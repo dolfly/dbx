@@ -915,6 +915,66 @@ fn sqlite_autoincrement_rejects_composite_primary_keys_and_non_integer_types() {
 }
 
 #[test]
+fn clickhouse_create_table_names_an_engine_and_a_sorting_key() {
+    let mut id = column("id");
+    id.data_type = "UInt32".to_string();
+    let mut note = column("note");
+    note.data_type = "Nullable(String)".to_string();
+    let options = |columns| structure_change_options(DatabaseType::ClickHouse, None, "logs", columns);
+
+    let result = build_create_table_sql(options(vec![note.clone()]));
+    assert_eq!(result.warnings, Vec::<String>::new());
+    assert_eq!(
+        result.statements,
+        vec!["CREATE TABLE \"logs\" (\n  \"note\" Nullable(String)\n) ENGINE = MergeTree ORDER BY tuple();"]
+    );
+
+    id.is_primary_key = true;
+    id.is_nullable = false;
+    let result = build_create_table_sql(options(vec![id, note]));
+    assert_eq!(
+        result.statements,
+        vec![
+            "CREATE TABLE \"logs\" (\n  \"id\" UInt32,\n  \"note\" Nullable(String),\n  PRIMARY KEY (\"id\")\n) ENGINE = MergeTree ORDER BY (\"id\");"
+        ]
+    );
+}
+
+#[test]
+fn clickhouse_create_table_rejects_starrocks_layout_options() {
+    let mut id = column("id");
+    id.data_type = "UInt32".into();
+    let options = structure_change_options(DatabaseType::ClickHouse, None, "logs", vec![id]);
+    let result = build_create_table_sql_with_dialect_options(
+        options,
+        None,
+        starrocks_layout_options(StarRocksTimeGranularity::Day),
+    );
+    assert!(result.statements.is_empty());
+    assert_eq!(result.warnings, ["StarRocks physical options require a StarRocks connection."]);
+}
+
+#[test]
+fn clickhouse_create_table_orders_by_the_quoted_composite_primary_key() {
+    let key = |name| {
+        let mut col = column(name);
+        col.data_type = "UInt32".into();
+        col.is_primary_key = true;
+        col.is_nullable = false;
+        col
+    };
+    let mut note = column("note");
+    note.data_type = "Nullable(String)".into();
+    let options =
+        structure_change_options(DatabaseType::ClickHouse, None, "events", vec![key("tenant id"), note, key("order")]);
+    let result = build_create_table_sql(options);
+    assert!(result.warnings.is_empty());
+    assert_eq!(result.statements.len(), 1);
+    let keys = r#"("tenant id", "order")"#;
+    assert!(result.statements[0].ends_with(&format!("PRIMARY KEY {keys}\n) ENGINE = MergeTree ORDER BY {keys};")));
+}
+
+#[test]
 fn starrocks_create_table_preserves_native_column_types() {
     let types = [
         "BIGINT",
