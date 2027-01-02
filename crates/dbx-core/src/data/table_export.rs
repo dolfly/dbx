@@ -1253,6 +1253,63 @@ impl TableExportSqlWriter {
     }
 }
 
+// Write one pair of identity statements across all pages, and none for an empty export.
+struct TableSqlBatches {
+    wrote: bool,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl TableSqlBatches {
+    fn new(
+        request: &TableExportRequest,
+        database: DatabaseType,
+        identity: Option<&crate::data::oracle_generated::OracleIdentity>,
+        columns: &[String],
+        excluded: &[String],
+    ) -> Self {
+        let mut batches = Self { wrote: false, before: None, after: None };
+        if let Some(id) = identity.filter(|id| {
+            request.insert_dialect == SqlInsertDialect::Source
+                && columns.contains(&id.column)
+                && !excluded.contains(&id.column)
+        }) {
+            let table = export_data_table(
+                Some(database),
+                export_insert_target_schema(request, database).as_deref(),
+                &request.table_name,
+                request.identifier_quote.as_deref(),
+            );
+            batches.before = id.allow_values_sql(&table);
+            batches.after = Some(id.restore_sql(&table));
+        }
+        batches
+    }
+
+    fn write_batch(&mut self, file: &mut impl Write, statements: Vec<String>) -> Result<(), String> {
+        if !statements.is_empty() {
+            if let Some(sql) = self.before.take() {
+                writeln!(file, "{sql};").map_err(|e| format!("Failed to write SQL: {e}"))?;
+            }
+        }
+        write_sql_export_statements(file, statements, &mut self.wrote)
+    }
+
+    fn finish(self, file: &mut impl Write) -> Result<(), String> {
+        if self.wrote {
+            file.write_all(
+                b"
+",
+            )
+            .map_err(|e| format!("Failed to write SQL: {e}"))?;
+            if let Some(sql) = self.after {
+                writeln!(file, "{sql};").map_err(|e| format!("Failed to write SQL: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+}
+
 fn write_sql_export_statements(
     file: &mut impl Write,
     statements: Vec<String>,
@@ -1307,6 +1364,7 @@ async fn try_export_native_table_stream(
     column_types: &[Option<String>],
     column_extras: &[Option<String>],
     sql_projection: Option<&SqlExportProjection>,
+    oracle_identity: Option<&crate::data::oracle_generated::OracleIdentity>,
     primary_keys: &[String],
     total_rows: Option<u64>,
     row_limit: Option<usize>,
@@ -1598,7 +1656,7 @@ async fn try_export_native_table_stream(
                 ),
             );
             let mut pending_rows: Vec<Vec<Value>> = Vec::new();
-            let mut wrote_statements = false;
+            let mut batches = TableSqlBatches::new(request, *db_type, oracle_identity, &columns, &exclude_columns);
             let mut flush_pending =
                 |file: &mut TableExportSqlWriter, pending_rows: &mut Vec<Vec<Value>>| -> Result<(), String> {
                     if pending_rows.is_empty() {
@@ -1623,7 +1681,7 @@ async fn try_export_native_table_stream(
                         &exclude_columns,
                         request.insert_dialect,
                     )?;
-                    write_sql_export_statements(file, statements, &mut wrote_statements)?;
+                    batches.write_batch(file, statements)?;
                     Ok(())
                 };
             let result = stream_native_table_rows(
@@ -1647,9 +1705,7 @@ async fn try_export_native_table_stream(
             .await;
             if result.is_ok() {
                 flush_pending(&mut file, &mut pending_rows)?;
-                if wrote_statements {
-                    file.write_all(b"\n").map_err(|e| format!("Failed to write SQL: {e}"))?;
-                }
+                batches.finish(&mut file)?;
                 file.finish(&format!("{}.sql", request.table_name))?;
             }
             result
@@ -2045,6 +2101,16 @@ async fn export_table_data_core_inner(
         }
     }
 
+    let oracle_identity =
+        if request.format.eq_ignore_ascii_case("sql") && crate::data::oracle_generated::applies_to(db_type) {
+            let schema = request.schema.as_deref().unwrap_or("");
+            let generated = crate::data::oracle_generated::read(state, &pool_key, schema, &request.table_name).await;
+            generated.mark_export_columns(&col_names, &mut column_extras);
+            generated.identity
+        } else {
+            None
+        };
+
     // First validate against the projected/known columns with zero extra metadata
     // round trips. If that passes on an A/default -> B quote override for a
     // column-subset export whose filter/sort still contains a double-quoted token
@@ -2209,6 +2275,7 @@ async fn export_table_data_core_inner(
         &column_types,
         &column_extras,
         sql_projection.as_ref(),
+        oracle_identity.as_ref(),
         &primary_keys,
         total_rows,
         row_limit,
@@ -2785,7 +2852,6 @@ async fn export_table_data_core_inner(
             file.write_all(b"\n").map_err(|e| format!("Failed to write Markdown: {e}"))?;
         }
         "sql" => {
-            let mut wrote_statements = false;
             let projection = sql_projection.as_ref().ok_or_else(|| "Missing SQL export projection".to_string())?;
             let exclude_columns = projection.project_excluded_columns(
                 &col_names,
@@ -2796,6 +2862,13 @@ async fn export_table_data_core_inner(
                     &col_names,
                     &column_extras,
                 ),
+            );
+            let mut batches = TableSqlBatches::new(
+                request,
+                db_type,
+                oracle_identity.as_ref(),
+                &projection.project(&col_names),
+                &exclude_columns,
             );
             if tree_mode {
                 let selected = projection.project(&col_names);
@@ -2883,7 +2956,7 @@ async fn export_table_data_core_inner(
                     &exclude_columns,
                     request.insert_dialect,
                 )?;
-                write_sql_export_statements(&mut file, statements, &mut wrote_statements)?;
+                batches.write_batch(&mut file, statements)?;
 
                 rows_exported += row_count as u64;
                 if use_keyset {
@@ -2906,9 +2979,7 @@ async fn export_table_data_core_inner(
                 }
             }
 
-            if wrote_statements {
-                file.write_all(b"\n").map_err(|e| format!("Failed to write SQL: {e}"))?;
-            }
+            batches.finish(&mut file)?;
         }
         other => {
             return Err(format!("Unsupported export format: {other}"));
@@ -2947,6 +3018,34 @@ mod tests {
     use std::io::Read;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn oracle_identity_wraps_only_selected_source_rows_once() {
+        let mut request: TableExportRequest = serde_json::from_value(json!({
+            "exportId": "e", "connectionId": "c", "database": "db", "schema": "SCOTT",
+            "tableName": "T", "filePath": "t.sql", "format": "sql", "omitDatabaseQualifier": true
+        }))
+        .unwrap();
+        let identity =
+            crate::data::oracle_generated::OracleIdentity { column: "ID".into(), generation: "ALWAYS".into() };
+        let export = |request: &TableExportRequest, columns: &[String], excluded: &[String], rows: usize| {
+            let mut batches = TableSqlBatches::new(request, DatabaseType::Oracle, Some(&identity), columns, excluded);
+            let mut file = Vec::new();
+            for _ in 0..rows {
+                batches.write_batch(&mut file, vec!["INSERT;".into()]).unwrap();
+            }
+            batches.finish(&mut file).unwrap();
+            String::from_utf8(file).unwrap()
+        };
+        let id = ["ID".into()];
+        assert_eq!(export(&request, &id, &[], 2),
+            "ALTER TABLE \"T\" MODIFY (\"ID\" GENERATED BY DEFAULT AS IDENTITY);\nINSERT;\nINSERT;\nALTER TABLE \"T\" MODIFY (\"ID\" GENERATED ALWAYS AS IDENTITY (START WITH LIMIT VALUE));\n");
+        assert_eq!(export(&request, &id, &[], 0), "");
+        assert_eq!(export(&request, &id, &id, 1), "INSERT;\n");
+        assert_eq!(export(&request, &["X".into()], &[], 1), "INSERT;\n");
+        request.insert_dialect = SqlInsertDialect::Standard;
+        assert_eq!(export(&request, &id, &[], 1), "INSERT;\n");
+    }
 
     #[test]
     fn staged_table_sql_zip_uses_the_destination_name_for_its_parts() {
@@ -3077,6 +3176,7 @@ mod tests {
                 &types,
                 &[],
                 Some(&projection),
+                None,
                 &["id".to_string()],
                 None,
                 None,

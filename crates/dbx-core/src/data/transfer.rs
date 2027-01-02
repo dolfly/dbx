@@ -17471,12 +17471,20 @@ where
         apply_sqlserver_write_types(&write_col_names, &mut col_types, &target_columns);
     }
 
-    // The target computes its generated expressions. Filter the resolved target names so a computed source
-    // stays writable into a plain target.
+    let oracle_generated = if crate::data::oracle_generated::applies_to(*target_db_type) {
+        crate::data::oracle_generated::read(state, target_pool_key, &request.target_schema, &target_table).await
+    } else {
+        Default::default()
+    };
+
+    // Use exact names for resolved Oracle targets: quoted identifiers may differ only by case.
     let generated_columns = target_generated_columns(target_db_type, &target_columns);
-    if write_col_names.iter().any(|name| generated_columns.iter().any(|generated| generated.eq_ignore_ascii_case(name)))
-    {
-        let keep = |name: &str| !generated_columns.iter().any(|generated| generated.eq_ignore_ascii_case(name));
+    let generated = |name: &str| {
+        oracle_generated.virtual_columns.contains(name)
+            || generated_columns.iter().any(|column| column.eq_ignore_ascii_case(name))
+    };
+    if write_col_names.iter().any(|name| generated(name)) {
+        let keep = |name: &str| !generated(name);
         let mut kept_columns = Vec::with_capacity(writable_columns.len());
         let mut kept_names = Vec::with_capacity(write_col_names.len());
         let mut kept_types = Vec::with_capacity(col_types.len());
@@ -17559,8 +17567,7 @@ where
             let pks: Vec<String> = transfer_key_columns(&target_columns, target_db_type)
                 .into_iter()
                 .filter(|name| {
-                    generated_columns.iter().any(|generated| generated.eq_ignore_ascii_case(name))
-                        || col_names.iter().any(|column_name| column_name.eq_ignore_ascii_case(name))
+                    generated(name) || col_names.iter().any(|column_name| column_name.eq_ignore_ascii_case(name))
                 })
                 .collect();
             if pks.is_empty() {
@@ -18008,7 +18015,8 @@ where
     } else {
         None
     };
-    let transfer_result: Result<(), String> = async {
+    let oracle_identity = oracle_generated.identity.filter(|identity| write_col_names.contains(&identity.column));
+    let copy = async {
         if copy_rows.is_some() {
             // The COPY fast path already streamed the whole table.
             return Ok(());
@@ -18353,8 +18361,19 @@ where
             }
         }
         Ok(())
-    }
-    .await;
+    };
+    let transfer_result = if let Some(identity) = &oracle_identity {
+        let full_table = qualified_table(&target_table, &request.target_schema, target_db_type, None);
+        identity
+            .copy_values(
+                &full_table,
+                |sql| async move { execute_on_pool(state, target_pool_key, &sql).await.map(|_| ()) },
+                copy,
+            )
+            .await
+    } else {
+        copy.await
+    };
     close_agent_transfer_cursor(state, source_pool_key, &mut agent_cursor).await;
     if let Some(reader) = compressed_reader {
         reader.close().await;
@@ -18421,6 +18440,7 @@ where
     // the generated DDL just created, and a preexisting target may not have one.
     // OceanBase Oracle and DM8 stay out until their behavior is verified.
     if *target_db_type == DatabaseType::Oracle
+        && oracle_identity.is_none()
         && request.create_table
         && !target_table_preexisting
         && total_transferred > 0
