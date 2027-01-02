@@ -746,6 +746,9 @@ where
         // inline (a foreign key cycle has no valid CREATE TABLE order at all). The
         // rename pre-pass already freed the backup constraint names, so these re-create
         // the original names without colliding.
+        // SQL Server checks can call functions selected for transfer, which are created below.
+        let pending_checks =
+            if target_db_type == DatabaseType::SqlServer { std::mem::take(&mut pending_fk_alters) } else { Vec::new() };
         let mut failed_fk_tables: Vec<String> = Vec::new();
         let mut failed_fk_count = 0usize;
         for (table, alter_sql) in &pending_fk_alters {
@@ -787,6 +790,15 @@ where
             )
             .await
         };
+        let object_result = apply_deferred_checks(
+            &state,
+            &target_pool_key,
+            &transfer_id,
+            object_result,
+            pending_checks,
+            &mut failed_tables,
+        )
+        .await;
         match object_result {
             Ok(outcome) => {
                 if let Some(journal) = history.as_ref() {
@@ -968,11 +980,55 @@ where
     app.take_terminal(&transfer_id, total_tables)
 }
 
+async fn apply_deferred_checks(
+    state: &AppState,
+    target_pool_key: &str,
+    transfer_id: &str,
+    object_result: Result<super::transfer::TransferObjectOutcome, String>,
+    pending_checks: Vec<(String, String)>,
+    failed_tables: &mut Vec<String>,
+) -> Result<super::transfer::TransferObjectOutcome, String> {
+    if matches!(&object_result, Err(error) if error == "Cancelled") {
+        return object_result;
+    }
+    for (table, sql) in pending_checks {
+        if super::transfer::is_cancelled(transfer_id).await {
+            return Err("Cancelled".into());
+        }
+        if let Err(e) = super::transfer::execute_on_pool(state, target_pool_key, &sql).await {
+            failed_tables.push(format!("check constraint on {table}: {e}"));
+        }
+    }
+    object_result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::connection::ConnectionConfig;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelled_schema_work_never_submits_deferred_checks() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&directory.path().join("storage.db")).await.unwrap();
+        let state = AppState::new_with_plugin_dir(storage, directory.path().join("plugins"));
+        let id = "cancel-before-deferred-check";
+        for cancelled in [false, true] {
+            let result = if cancelled {
+                super::super::transfer::set_cancelled(id).await;
+                Ok(Default::default())
+            } else {
+                Err("Cancelled".to_string())
+            };
+            let mut errors = Vec::new();
+            let checks = vec![("t".to_string(), "ALTER TABLE t ADD CHECK (id > 0)".to_string())];
+            let result = apply_deferred_checks(&state, "missing-pool", id, result, checks, &mut errors).await;
+            super::super::transfer::clear_cancelled(id).await;
+            assert!(matches!(result, Err(e) if e == "Cancelled"));
+            assert!(errors.is_empty(), "no statement should reach the missing pool");
+        }
+    }
 
     #[test]
     fn oracle_xugu_preflight_cancellation_is_not_a_schema_error() {
