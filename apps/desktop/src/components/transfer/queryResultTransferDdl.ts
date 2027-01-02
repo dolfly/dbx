@@ -245,7 +245,15 @@ export function rewriteCreateTableName(ddl: string, qualifiedTable: string, data
   let createCount = 0;
   let resolvedSource = sourceTable;
   let resolvedSchema = sourceSchema;
-  const matchIdentifier = (token: SqlSemanticToken, value: string) => (token.kind === "quoted_identifier" ? identifier(token) === value : identifier(token)?.toLowerCase() === value.toLowerCase());
+  // SQLite folds ASCII letters even for quoted identifiers, but keeps non-ASCII names distinct.
+  const sqlite = sqlFormatDialectForDbType(databaseType) === "sqlite";
+  const sqliteKey = (name: string) => name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const matchIdentifier = (token: SqlSemanticToken, value: string) => {
+    const name = identifier(token);
+    if (name === undefined) return false;
+    if (sqlite) return sqliteKey(name) === sqliteKey(value);
+    return token.kind === "quoted_identifier" ? name === value : name.toLowerCase() === value.toLowerCase();
+  };
   const matchesSource = (parts: SqlSemanticToken[]) => parts.length > 0 && !!resolvedSource && matchIdentifier(parts[parts.length - 1]!, resolvedSource) && (parts.length < 2 || !resolvedSchema || matchIdentifier(parts[parts.length - 2]!, resolvedSchema));
   const renameObject = (token: SqlSemanticToken) => {
     const name = identifier(token)!;
