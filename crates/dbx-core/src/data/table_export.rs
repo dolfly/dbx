@@ -335,6 +335,32 @@ fn resolve_requested_export_column_types(
         .collect()
 }
 
+/// Filter both explicit and catalog-derived projections before SELECT. Worksheet
+/// headings and types are positional, so they must follow the same projection.
+fn remove_clickhouse_ephemeral_columns(
+    names: &mut Vec<String>,
+    types: &mut Vec<Option<String>>,
+    extras: &mut Vec<Option<String>>,
+    keys: &mut Vec<String>,
+    request: &mut TableExportRequest,
+) {
+    for index in (0..extras.len()).rev() {
+        if crate::data_grid_sql::clickhouse_computed_kind(extras[index].as_deref()) != Some("ephemeral") {
+            continue;
+        }
+        let name = names.remove(index);
+        types.remove(index);
+        extras.remove(index);
+        keys.retain(|key| *key != name);
+        if let Some(headers) = request.column_comments.as_mut().filter(|headers| index < headers.len()) {
+            headers.remove(index);
+        }
+        if let Some(columns) = &mut request.selected_columns {
+            columns.retain(|column| column.name != name);
+        }
+    }
+}
+
 fn table_columns_by_name(table_columns: &[crate::db::ColumnInfo]) -> HashMap<String, &crate::db::ColumnInfo> {
     let mut by_name = HashMap::with_capacity(table_columns.len());
     for column in table_columns {
@@ -352,7 +378,7 @@ fn find_table_column<'a>(
     if let Some(column) = table_columns.iter().find(|column| column.name == requested) {
         return Some(column);
     }
-    if matches!(database_type, DatabaseType::Postgres | DatabaseType::Redshift) {
+    if matches!(database_type, DatabaseType::Postgres | DatabaseType::Redshift | DatabaseType::ClickHouse) {
         return None;
     }
     table_columns_by_lower.get(&requested.to_ascii_lowercase()).copied()
@@ -1996,79 +2022,97 @@ async fn export_table_data_core_inner(
     let requested_columns = request.columns.as_ref().filter(|columns| !columns.is_empty());
     let has_custom_filter_or_order = request.where_input.as_ref().is_some_and(|value| !value.trim().is_empty())
         || request.order_by.as_ref().is_some_and(|value| !value.trim().is_empty());
-    let (col_names, column_types, mut column_extras, primary_keys, table_columns) = if let Some(requested_columns) =
-        requested_columns
-    {
-        let (mut col_names, requested_column_types, primary_keys) = resolve_requested_export_columns(
-            db_type,
-            requested_columns,
-            request.column_types.as_deref(),
-            request.primary_keys.as_deref(),
-        );
-        let xlsx_needs_types = request.bigint_as_text
-            && request.format.eq_ignore_ascii_case("xlsx")
-            && (requested_column_types.len() != col_names.len()
-                || requested_column_types.iter().any(|column_type| column_type.as_deref().is_none_or(str::is_empty)));
-        let needs_column_metadata =
-            requested_sql_export_needs_column_metadata(db_type, &request.format) || xlsx_needs_types;
-        let needs_keyset_metadata = db_type == DatabaseType::SqlServer
-            && !has_custom_filter_or_order
-            && !primary_keys.is_empty()
-            && primary_keys.iter().all(|key| col_names.contains(key));
-        let table_columns = if needs_column_metadata || needs_keyset_metadata {
-            let result = Box::pin(crate::schema::get_columns_core(
+    let (mut col_names, mut column_types, mut column_extras, mut primary_keys, table_columns) =
+        if let Some(requested_columns) = requested_columns {
+            let (mut col_names, requested_column_types, primary_keys) = resolve_requested_export_columns(
+                db_type,
+                requested_columns,
+                request.column_types.as_deref(),
+                request.primary_keys.as_deref(),
+            );
+            let xlsx_needs_types = request.bigint_as_text
+                && request.format.eq_ignore_ascii_case("xlsx")
+                && (requested_column_types.len() != col_names.len()
+                    || requested_column_types
+                        .iter()
+                        .any(|column_type| column_type.as_deref().is_none_or(str::is_empty)));
+            let needs_column_metadata = db_type == DatabaseType::ClickHouse
+                || requested_sql_export_needs_column_metadata(db_type, &request.format)
+                || xlsx_needs_types;
+            let needs_keyset_metadata = db_type == DatabaseType::SqlServer
+                && !has_custom_filter_or_order
+                && !primary_keys.is_empty()
+                && primary_keys.iter().all(|key| col_names.contains(key));
+            let table_columns = if needs_column_metadata || needs_keyset_metadata {
+                let result = Box::pin(crate::schema::get_columns_core(
+                    state,
+                    &request.connection_id,
+                    &request.database,
+                    request.schema.as_deref().unwrap_or(""),
+                    &request.table_name,
+                ))
+                .await;
+                if needs_column_metadata {
+                    result?
+                } else {
+                    result.unwrap_or_default()
+                }
+            } else {
+                Vec::new()
+            };
+            let (mut column_types, mut column_extras) = if needs_column_metadata {
+                (
+                    resolve_requested_export_column_types(db_type, &col_names, &requested_column_types, &table_columns),
+                    resolve_requested_export_column_extras(db_type, &col_names, &table_columns),
+                )
+            } else {
+                (
+                    requested_column_types,
+                    resolve_requested_column_extras_by_position(
+                        db_type,
+                        requested_columns,
+                        request.column_extras.as_deref(),
+                    ),
+                )
+            };
+            if tree_mode && request.format.eq_ignore_ascii_case("sql") {
+                iotdb_export::add_implicit_time(&mut col_names, &mut column_types, &mut column_extras);
+            }
+            (col_names, column_types, column_extras, primary_keys, table_columns)
+        } else {
+            let columns = Box::pin(crate::schema::get_columns_core(
                 state,
                 &request.connection_id,
                 &request.database,
                 request.schema.as_deref().unwrap_or(""),
                 &request.table_name,
             ))
-            .await;
-            if needs_column_metadata {
-                result?
-            } else {
-                result.unwrap_or_default()
+            .await?;
+            let mut col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+            let mut column_types: Vec<Option<String>> = columns.iter().map(|c| Some(c.data_type.clone())).collect();
+            let mut column_extras: Vec<Option<String>> = columns.iter().map(|c| c.extra.clone()).collect();
+            if tree_mode {
+                iotdb_export::add_implicit_time(&mut col_names, &mut column_types, &mut column_extras);
             }
-        } else {
-            Vec::new()
+            let primary_keys: Vec<String> =
+                columns.iter().filter(|c| c.is_primary_key).map(|c| c.name.clone()).collect();
+            (col_names, column_types, column_extras, primary_keys, columns)
         };
-        let (mut column_types, mut column_extras) = if needs_column_metadata {
-            (
-                resolve_requested_export_column_types(db_type, &col_names, &requested_column_types, &table_columns),
-                resolve_requested_export_column_extras(db_type, &col_names, &table_columns),
-            )
-        } else {
-            (
-                requested_column_types,
-                resolve_requested_column_extras_by_position(
-                    db_type,
-                    requested_columns,
-                    request.column_extras.as_deref(),
-                ),
-            )
-        };
-        if tree_mode && request.format.eq_ignore_ascii_case("sql") {
-            iotdb_export::add_implicit_time(&mut col_names, &mut column_types, &mut column_extras);
-        }
-        (col_names, column_types, column_extras, primary_keys, table_columns)
-    } else {
-        let columns = Box::pin(crate::schema::get_columns_core(
-            state,
-            &request.connection_id,
-            &request.database,
-            request.schema.as_deref().unwrap_or(""),
-            &request.table_name,
-        ))
-        .await?;
-        let mut col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-        let mut column_types: Vec<Option<String>> = columns.iter().map(|c| Some(c.data_type.clone())).collect();
-        let mut column_extras: Vec<Option<String>> = columns.iter().map(|c| c.extra.clone()).collect();
-        if tree_mode {
-            iotdb_export::add_implicit_time(&mut col_names, &mut column_types, &mut column_extras);
-        }
-        let primary_keys: Vec<String> = columns.iter().filter(|c| c.is_primary_key).map(|c| c.name.clone()).collect();
-        (col_names, column_types, column_extras, primary_keys, columns)
-    };
+    let mut readable_request = Cow::Borrowed(request);
+    if db_type == DatabaseType::ClickHouse
+        && column_extras
+            .iter()
+            .any(|extra| crate::data_grid_sql::clickhouse_computed_kind(extra.as_deref()) == Some("ephemeral"))
+    {
+        remove_clickhouse_ephemeral_columns(
+            &mut col_names,
+            &mut column_types,
+            &mut column_extras,
+            &mut primary_keys,
+            readable_request.to_mut(),
+        );
+    }
+    let request = readable_request.as_ref();
     let sql_context = TableExportSqlContext { sqlserver_columns: &table_columns, ..sql_context };
     if request.format.eq_ignore_ascii_case("sql")
         && db_type == DatabaseType::Dameng
@@ -3109,6 +3153,41 @@ mod tests {
             &extras
         )
         .is_empty());
+    }
+
+    #[test]
+    fn clickhouse_explicit_export_keeps_headers_aligned_after_ephemeral_column() {
+        let mut request: TableExportRequest = serde_json::from_value(json!({
+            "exportId":"x", "connectionId":"c", "database":"db", "tableName":"t",
+            "filePath":"t.xlsx", "format":"xlsx", "columnComments":["Input","Stored"]
+        }))
+        .unwrap();
+        let mut names = vec!["input".to_string(), "m".to_string()];
+        let mut types = vec![Some("UInt32".into()), Some("UInt64".into())];
+        let mut extras = vec![Some("ephemeral".into()), Some("materialized".into())];
+        let mut keys = vec!["m".to_string()];
+        remove_clickhouse_ephemeral_columns(&mut names, &mut types, &mut extras, &mut keys, &mut request);
+        assert_eq!(names, ["m"]);
+        assert_eq!(types, [Some("UInt64".into())]);
+        assert_eq!(extras, [Some("materialized".into())]);
+        assert_eq!(keys, ["m"]);
+        assert_eq!(request.column_comments.unwrap(), [Some("Stored".into())]);
+    }
+
+    #[test]
+    fn clickhouse_explicit_export_resolves_case_distinct_kinds() {
+        let columns = [
+            crate::db::ColumnInfo { name: "Rate".into(), extra: Some("ephemeral".into()), ..Default::default() },
+            crate::db::ColumnInfo { name: "rate".into(), ..Default::default() },
+        ];
+        assert_eq!(
+            resolve_requested_export_column_extras(
+                DatabaseType::ClickHouse,
+                &["rate".into(), "Rate".into(), "RATE".into()],
+                &columns
+            ),
+            [None, Some("ephemeral".into()), None]
+        );
     }
 
     #[test]

@@ -2708,6 +2708,12 @@ fn is_mysql_non_insertable_transfer_column(column: &db::ColumnInfo, source_db_ty
     *source_db_type == DatabaseType::Mysql && is_mysql_generated_column_extra(column.extra.as_deref())
 }
 
+/// An `EPHEMERAL` column of ClickHouse is not stored, so a transfer has nothing to read.
+fn is_clickhouse_unreadable_transfer_column(column: &db::ColumnInfo, source_db_type: &DatabaseType) -> bool {
+    *source_db_type == DatabaseType::ClickHouse
+        && crate::data_grid_sql::clickhouse_computed_kind(column.extra.as_deref()) == Some("ephemeral")
+}
+
 fn writable_transfer_columns(
     columns: &[db::ColumnInfo],
     source_db_type: &DatabaseType,
@@ -2719,6 +2725,7 @@ fn writable_transfer_columns(
             !is_sqlserver_non_insertable_transfer_column(column, source_db_type, target_db_type)
                 && !is_xugu_non_insertable_transfer_column(column, source_db_type, target_db_type)
                 && !is_mysql_non_insertable_transfer_column(column, source_db_type)
+                && !is_clickhouse_unreadable_transfer_column(column, source_db_type)
         })
         .cloned()
         .collect()
@@ -2760,12 +2767,39 @@ pub(crate) fn is_sqlite_generated_column_extra(extra: Option<&str>) -> bool {
 fn target_generated_columns(target_db_type: &DatabaseType, target_columns: &[db::ColumnInfo]) -> Vec<String> {
     let is_generated = match target_db_type {
         DatabaseType::Postgres | DatabaseType::Kingbase => is_postgres_generated_column,
+        DatabaseType::ClickHouse => {
+            |column: &db::ColumnInfo| crate::data_grid_sql::is_clickhouse_computed_column_extra(column.extra.as_deref())
+        }
         target if is_sqlite_transfer_dialect(target) => {
             |column: &db::ColumnInfo| is_sqlite_generated_column_extra(column.extra.as_deref())
         }
         _ => return Vec::new(),
     };
     target_columns.iter().filter(|column| is_generated(column)).map(|column| column.name.clone()).collect()
+}
+
+pub(crate) const CLICKHOUSE_RESTORE_MATERIALIZED: &str = " SETTINGS insert_allow_materialized_columns=1";
+
+/// Preserve stored values for equivalent expressions (including volatile ones).
+/// An unrelated target expression is still computed by the target.
+fn clickhouse_restore_columns(
+    source: &[db::ColumnInfo],
+    names: &[String],
+    target: &[db::ColumnInfo],
+    generated: &mut Vec<String>,
+) -> bool {
+    let before = generated.len();
+    generated.retain(|name| {
+        let Some(dest) = target.iter().find(|c| c.name == *name) else { return true };
+        !(crate::data_grid_sql::clickhouse_computed_kind(dest.extra.as_deref()) == Some("materialized")
+            && source.iter().zip(names).any(|(src, resolved)| {
+                resolved == name
+                    && crate::data_grid_sql::clickhouse_computed_kind(src.extra.as_deref()) == Some("materialized")
+                    && src.data_type == dest.data_type
+                    && src.column_default == dest.column_default
+            }))
+    });
+    generated.len() != before
 }
 
 fn mysql_generated_only_transfer(
@@ -7910,18 +7944,9 @@ impl InsertSqlTemplate {
         schema: &str,
         db_type: &DatabaseType,
         catalog: Option<&str>,
-        overrides_postgres_system_values: bool,
+        overrides_generated_values: bool,
     ) -> Self {
-        Self::new_with_column_quoting(
-            columns,
-            table,
-            schema,
-            db_type,
-            catalog,
-            overrides_postgres_system_values,
-            true,
-            None,
-        )
+        Self::new_with_column_quoting(columns, table, schema, db_type, catalog, overrides_generated_values, true, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7931,7 +7956,7 @@ impl InsertSqlTemplate {
         schema: &str,
         db_type: &DatabaseType,
         catalog: Option<&str>,
-        overrides_postgres_system_values: bool,
+        overrides_generated_values: bool,
         quote_target_column_names: bool,
         identifier_quote: Option<&str>,
     ) -> Self {
@@ -7941,11 +7966,13 @@ impl InsertSqlTemplate {
             .map(|column| transfer_write_column(column, db_type, quote_target_column_names, identifier_quote))
             .collect::<Vec<_>>()
             .join(", ");
-        let overriding = if overrides_postgres_system_values
+        let overriding = if overrides_generated_values
             && matches!(db_type, DatabaseType::Postgres | DatabaseType::Kingbase | DatabaseType::H2)
             && !(*db_type == DatabaseType::Postgres && identifier_quote.is_some())
         {
             " OVERRIDING SYSTEM VALUE"
+        } else if overrides_generated_values && *db_type == DatabaseType::ClickHouse {
+            CLICKHOUSE_RESTORE_MATERIALIZED
         } else {
             ""
         };
@@ -8126,7 +8153,7 @@ fn generate_insert_ignore_duplicates_from_value_rows(
     schema: &str,
     db_type: &DatabaseType,
     catalog: Option<&str>,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
 ) -> String {
@@ -8143,7 +8170,7 @@ fn generate_insert_ignore_duplicates_from_value_rows(
 
     let use_mysql_style_conflict =
         uses_mysql_style_upsert(db_type) || (*db_type == DatabaseType::Postgres && identifier_quote.is_some());
-    let overriding = if overrides_postgres_system_values
+    let overriding = if overrides_generated_values
         && matches!(db_type, DatabaseType::Postgres | DatabaseType::Kingbase)
         && !use_mysql_style_conflict
     {
@@ -8259,7 +8286,7 @@ fn generate_upsert_typed_for_transfer(
     db_type: &DatabaseType,
     pk_columns: &[String],
     catalog: Option<&str>,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     mysql_spatial_markers: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
@@ -8319,13 +8346,12 @@ fn generate_upsert_typed_for_transfer(
                 .map(|column| transfer_write_column(column, db_type, quote_target_column_names, identifier_quote))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let overriding = if overrides_postgres_system_values
-                && matches!(db_type, DatabaseType::Postgres | DatabaseType::Kingbase)
-            {
-                " OVERRIDING SYSTEM VALUE"
-            } else {
-                ""
-            };
+            let overriding =
+                if overrides_generated_values && matches!(db_type, DatabaseType::Postgres | DatabaseType::Kingbase) {
+                    " OVERRIDING SYSTEM VALUE"
+                } else {
+                    ""
+                };
             let mut sql =
                 format!("INSERT INTO {full_table} ({col_list}){overriding} VALUES\n{}", value_rows.join(",\n"));
             if non_pk_columns.is_empty() {
@@ -9504,7 +9530,7 @@ fn generate_transfer_write_sql(
     db_type: &DatabaseType,
     pk_columns: &[String],
     catalog: Option<&str>,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     mysql_spatial_markers: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
@@ -9519,7 +9545,7 @@ fn generate_transfer_write_sql(
             db_type,
             pk_columns,
             catalog,
-            overrides_postgres_system_values,
+            overrides_generated_values,
             mysql_spatial_markers,
             quote_target_column_names,
             identifier_quote,
@@ -9534,7 +9560,7 @@ fn generate_transfer_write_sql(
                 schema,
                 db_type,
                 catalog,
-                overrides_postgres_system_values,
+                overrides_generated_values,
                 quote_target_column_names,
                 identifier_quote,
             );
@@ -9761,7 +9787,7 @@ fn generate_insert_typed_sql_batches_for_transfer(
     db_type: &DatabaseType,
     catalog: Option<&str>,
     limits: SqlBatchLimits,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     mysql_spatial_markers: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
@@ -9805,7 +9831,7 @@ fn generate_insert_typed_sql_batches_for_transfer(
         db_type,
         catalog,
         limits,
-        overrides_postgres_system_values,
+        overrides_generated_values,
         quote_target_column_names,
         identifier_quote,
     )?;
@@ -9842,7 +9868,7 @@ fn generate_insert_sql_batches_from_value_rows(
     db_type: &DatabaseType,
     catalog: Option<&str>,
     limits: SqlBatchLimits,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
 ) -> Result<Vec<(String, usize)>, String> {
@@ -9864,7 +9890,7 @@ fn generate_insert_sql_batches_from_value_rows(
         schema,
         db_type,
         catalog,
-        overrides_postgres_system_values,
+        overrides_generated_values,
         quote_target_column_names,
         identifier_quote,
     );
@@ -9940,7 +9966,7 @@ fn generate_transfer_write_sql_batches(
     db_type: &DatabaseType,
     pk_columns: &[String],
     catalog: Option<&str>,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     mysql_spatial_markers: bool,
 ) -> Result<Vec<String>, String> {
     generate_transfer_write_sql_batches_with_column_quoting(
@@ -9953,7 +9979,7 @@ fn generate_transfer_write_sql_batches(
         db_type,
         pk_columns,
         catalog,
-        overrides_postgres_system_values,
+        overrides_generated_values,
         mysql_spatial_markers,
         true,
         None,
@@ -9972,7 +9998,7 @@ fn generate_transfer_write_sql_batches_with_column_quoting(
     db_type: &DatabaseType,
     pk_columns: &[String],
     catalog: Option<&str>,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
     mysql_spatial_markers: bool,
     quote_target_column_names: bool,
     identifier_quote: Option<&str>,
@@ -9993,7 +10019,7 @@ fn generate_transfer_write_sql_batches_with_column_quoting(
             catalog,
             SqlBatchLimits::for_database(db_type, max_transfer_write_rows(db_type, mode))
                 .with_hard_sql_bytes(hard_sql_bytes),
-            overrides_postgres_system_values,
+            overrides_generated_values,
             mysql_spatial_markers,
             quote_target_column_names,
             identifier_quote,
@@ -10024,7 +10050,7 @@ fn generate_transfer_write_sql_batches_with_column_quoting(
             db_type,
             pk_columns,
             catalog,
-            overrides_postgres_system_values,
+            overrides_generated_values,
             mysql_spatial_markers,
             quote_target_column_names,
             identifier_quote,
@@ -10041,7 +10067,7 @@ fn generate_transfer_write_sql_batches_with_column_quoting(
                 db_type,
                 pk_columns,
                 catalog,
-                overrides_postgres_system_values,
+                overrides_generated_values,
                 mysql_spatial_markers,
                 quote_target_column_names,
                 identifier_quote,
@@ -11224,11 +11250,11 @@ fn json_value_f64(value: &serde_json::Value) -> Option<f64> {
 fn transfer_copy_fast_path_supported(
     pg_compat_transfer: bool,
     effective_mode: &TransferMode,
-    overrides_postgres_system_values: bool,
+    overrides_generated_values: bool,
 ) -> bool {
     pg_compat_transfer
         && matches!(effective_mode, TransferMode::Append | TransferMode::Overwrite)
-        && !overrides_postgres_system_values
+        && !overrides_generated_values
 }
 
 /// Builds the COPY read/write statements for the fast path. The column lists
@@ -17554,6 +17580,7 @@ where
                 | DatabaseType::Dameng
                 | DatabaseType::H2
                 | DatabaseType::SqlServer
+                | DatabaseType::ClickHouse
         );
     let mut target_columns = if needs_target_columns {
         get_columns_for_transfer(
@@ -17661,19 +17688,29 @@ where
         Default::default()
     };
 
-    // Use exact names for resolved Oracle targets: quoted identifiers may differ only by case.
-    let generated_columns = target_generated_columns(target_db_type, &target_columns);
-    let generated = |name: &str| {
+    // The target computes its generated expressions. Filter the resolved target names so a computed source
+    // stays writable into a plain target.
+    let mut generated_columns = target_generated_columns(target_db_type, &target_columns);
+    let restore_materialized = *target_db_type == DatabaseType::ClickHouse
+        && *source_db_type == DatabaseType::ClickHouse
+        && clickhouse_restore_columns(&writable_columns, &write_col_names, &target_columns, &mut generated_columns);
+    // Resolved names already use the target spelling. Rate and rate can be different columns.
+    let is_generated = |name: &str| {
         oracle_generated.virtual_columns.contains(name)
-            || generated_columns.iter().any(|column| column.eq_ignore_ascii_case(name))
+            || generated_columns.iter().any(|generated| {
+                if *target_db_type == DatabaseType::ClickHouse {
+                    generated == name
+                } else {
+                    generated.eq_ignore_ascii_case(name)
+                }
+            })
     };
-    if write_col_names.iter().any(|name| generated(name)) {
-        let keep = |name: &str| !generated(name);
+    if write_col_names.iter().any(|name| is_generated(name)) {
         let mut kept_columns = Vec::with_capacity(writable_columns.len());
         let mut kept_names = Vec::with_capacity(write_col_names.len());
         let mut kept_types = Vec::with_capacity(col_types.len());
         for ((column, name), column_type) in writable_columns.into_iter().zip(write_col_names).zip(col_types) {
-            if keep(&name) {
+            if !is_generated(&name) {
                 kept_columns.push(column);
                 kept_names.push(name);
                 kept_types.push(column_type);
@@ -17732,6 +17769,10 @@ where
         if is_cancelled(&request.transfer_id).await {
             return Err("Cancelled".to_string());
         }
+        if restore_materialized {
+            // Check support and profile restrictions before clearing an existing destination.
+            execute_on_pool(state, target_pool_key, &format!("SELECT 1{CLICKHOUSE_RESTORE_MATERIALIZED}")).await?;
+        }
         let truncate_sql = transfer_clear_table_sql(
             &target_table,
             &request.target_schema,
@@ -17751,7 +17792,7 @@ where
             let pks: Vec<String> = transfer_key_columns(&target_columns, target_db_type)
                 .into_iter()
                 .filter(|name| {
-                    generated(name) || col_names.iter().any(|column_name| column_name.eq_ignore_ascii_case(name))
+                    is_generated(name) || col_names.iter().any(|column_name| column_name.eq_ignore_ascii_case(name))
                 })
                 .collect();
             if pks.is_empty() {
@@ -17767,9 +17808,10 @@ where
 
     let writes_identity_insert_columns = matches!(target_db_type, DatabaseType::Dameng | DatabaseType::SqlServer)
         && selected_columns_include_identity_columns(&col_names, &target_columns);
-    let overrides_postgres_system_values = !target_is_opengauss
-        && matches!(target_db_type, DatabaseType::Postgres | DatabaseType::Kingbase | DatabaseType::H2)
-        && selected_columns_include_postgres_generated_always_identity_columns(&col_names, &target_columns);
+    let overrides_generated_values = restore_materialized
+        || !target_is_opengauss
+            && matches!(target_db_type, DatabaseType::Postgres | DatabaseType::Kingbase | DatabaseType::H2)
+            && selected_columns_include_postgres_generated_always_identity_columns(&col_names, &target_columns);
     // Transfer data in batches
     let batch_size = mysql_batch::rows_per_page(
         state,
@@ -17866,7 +17908,7 @@ where
     // below runs unchanged as a fallback.
     let mut copy_rows: Option<u64> = None;
     if table_filter.is_none()
-        && transfer_copy_fast_path_supported(pg_compat_transfer, &effective_mode, overrides_postgres_system_values)
+        && transfer_copy_fast_path_supported(pg_compat_transfer, &effective_mode, overrides_generated_values)
     {
         let (copy_out_sql, copy_in_sql) = postgres_copy_transfer_sql(
             &col_names,
@@ -18405,7 +18447,7 @@ where
                         target_db_type,
                         pk_columns,
                         request.target_catalog.as_deref(),
-                        overrides_postgres_system_values,
+                        overrides_generated_values,
                         mysql_spatial_markers,
                         request.quote_target_column_names,
                         target_quote,
@@ -23902,6 +23944,51 @@ CREATE TABLE "Other"."prefix""Source"."NAME" ("ID" INT);"#;
         assert!(!is_postgres_generated_column(&generated("id", "GENERATED ALWAYS AS IDENTITY")));
         assert!(!is_postgres_generated_column(&generated("id", "auto_increment")));
         assert!(!is_postgres_generated_column(&db::ColumnInfo { extra: None, ..test_column("plain", "int") }));
+    }
+
+    #[test]
+    fn clickhouse_transfer_writes_only_columns_it_can_read_and_the_target_stores() {
+        let column = |name: &str, extra: &str| db::ColumnInfo {
+            extra: (!extra.is_empty()).then(|| extra.to_string()),
+            ..test_column(name, "UInt32")
+        };
+        let columns = [column("a", ""), column("b", "materialized"), column("e", "ephemeral")];
+        let clickhouse = DatabaseType::ClickHouse;
+
+        let names = |columns: Vec<db::ColumnInfo>| columns.into_iter().map(|column| column.name).collect::<Vec<_>>();
+        // A materialized value is data worth copying into a target that has a plain column.
+        assert_eq!(names(writable_transfer_columns(&columns, &clickhouse, &DatabaseType::Postgres)), ["a", "b"]);
+        assert_eq!(target_generated_columns(&clickhouse, &columns), ["b", "e"]);
+    }
+
+    #[test]
+    fn clickhouse_matching_materialized_columns_preserve_values_only_for_identical_expressions() {
+        let mut m = test_column("Rate", "UInt32");
+        m.extra = Some("materialized".into());
+        m.column_default = Some("e + 1".into());
+        let mut generated = vec![m.name.clone()];
+        let source = [m.clone()];
+        let names = [m.name.clone()];
+        assert!(clickhouse_restore_columns(&source, &names, std::slice::from_ref(&m), &mut generated));
+        assert!(generated.is_empty());
+        generated.push(m.name.clone());
+        m.column_default = Some("e + 2".into());
+        assert!(!clickhouse_restore_columns(&source, &names, &[m], &mut generated));
+        let statements = generate_transfer_write_sql_batches(
+            &TransferMode::Append,
+            &names,
+            &[Some("UInt32".into())],
+            &[vec![json!(10)]],
+            "t",
+            "",
+            &DatabaseType::ClickHouse,
+            &[],
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(statements[0].contains("SETTINGS insert_allow_materialized_columns=1 VALUES"));
     }
 
     #[test]

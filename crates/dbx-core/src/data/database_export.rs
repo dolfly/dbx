@@ -2462,6 +2462,14 @@ pub(crate) fn build_export_insert_statements_excluding_with_dialect(
             )
         }) {
         " OVERRIDING SYSTEM VALUE"
+    } else if insert_dialect == SqlInsertDialect::Source
+        && options.database_type == Some(DatabaseType::ClickHouse)
+        && insert_columns.iter().any(|(index, _, _)| {
+            crate::data_grid_sql::clickhouse_computed_kind(options.column_extras.get(*index).and_then(Option::as_deref))
+                == Some("materialized")
+        })
+    {
+        crate::transfer::CLICKHOUSE_RESTORE_MATERIALIZED
     } else {
         ""
     };
@@ -2818,6 +2826,8 @@ fn is_export_insert_column(
         && (database_type != Some(DatabaseType::Kingbase) || !is_postgres_computed_column_extra(column_extra))
         && (!database_type.is_some_and(crate::data::oracle_generated::applies_to)
             || !is_mysql_generated_column_extra(column_extra))
+        && (database_type != Some(DatabaseType::ClickHouse)
+            || !matches!(crate::data_grid_sql::clickhouse_computed_kind(column_extra), Some("alias" | "ephemeral")))
         && !(is_sqlite_family(database_type) && crate::transfer::is_sqlite_generated_column_extra(column_extra))
 }
 
@@ -7172,6 +7182,9 @@ async fn export_database_sql_core_inner_with_phases(
                             column.comment.as_deref(),
                             column.extra.as_deref(),
                         ))
+                        // Not even selected: ClickHouse has nothing to read for `EPHEMERAL`.
+                        && !(db_type == DatabaseType::ClickHouse
+                            && matches!(crate::data_grid_sql::clickhouse_computed_kind(column.extra.as_deref()), Some("alias" | "ephemeral")))
                 })
                 .collect();
             let mut col_names = export_columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
@@ -11397,6 +11410,31 @@ COMMENT ON TABLE "s"."t" IS 'kept';"#
         .unwrap();
 
         assert_eq!(statements, vec!["INSERT INTO [t] ([note]) VALUES (N'C:\\new\\it''s');"]);
+    }
+
+    #[test]
+    fn clickhouse_backup_writes_stored_values_without_virtual_inputs() {
+        let statements = build_export_insert_statements(BuildExportInsertStatementsOptions {
+            database_type: Some(DatabaseType::ClickHouse),
+            identifier_quote: None,
+            schema: None,
+            table_name: Some("t".into()),
+            qualified_table_name: None,
+            columns: vec!["m".into(), "a".into(), "e".into()],
+            column_types: vec![Some("UInt32".into()); 3],
+            column_extras: vec![
+                Some("partition_key, materialized".into()),
+                Some("alias".into()),
+                Some("ephemeral".into()),
+            ],
+            spatial_columns: vec![],
+            spatial_values: vec![],
+            rows: vec![vec![json!(10), json!(11), json!(9)]],
+            batch_size: None,
+            preserve_original_language: false,
+        })
+        .unwrap();
+        assert_eq!(statements, ["INSERT INTO `t` (`m`) SETTINGS insert_allow_materialized_columns=1 VALUES (10);"]);
     }
 
     #[test]
