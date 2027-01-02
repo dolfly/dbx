@@ -409,6 +409,7 @@ pub(super) async fn prepare_table_ddl_for_session(
             request.quote_target_column_names,
             effective_strip_not_null,
             expression_defaults,
+            CreateTableMode::IfMissing,
         )
     };
 

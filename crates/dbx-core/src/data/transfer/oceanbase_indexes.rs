@@ -256,6 +256,7 @@ mod tests {
             true,
             false,
             false,
+            CreateTableMode::IfMissing,
         );
         let result = metadata(json!([
             ["PRIMARY", "id", 1, 0, "BTREE", null, "A"],
@@ -305,6 +306,7 @@ mod tests {
             true,
             false,
             false,
+            CreateTableMode::IfMissing,
         );
         let result =
             metadata(json!([["uk", "co`de", 1, 0, "BTREE", 12, "A"], ["ix", "co`de", 1, 1, "BTREE", null, "A"]]));
