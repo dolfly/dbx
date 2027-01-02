@@ -103,6 +103,71 @@ describe("queryStore table data refresh", () => {
     ]);
   });
 
+  it.each(["dyn", "pg"])("aligns DynamoDB pages by execution target on a %s tab", async (connectionId) => {
+    const sql = 'SELECT * FROM "items"';
+    mocks.getConnectionConfig.mockImplementation((id: string) => ({ id, db_type: id === "dyn" ? "dynamodb" : "postgres", database: "app" }));
+    mocks.prepareQueryPaginationExecutionPlan.mockImplementation(async ({ pagination }) => ({
+      sqlToExecute: sql,
+      pageLimit: pagination.limit,
+      pageOffset: pagination.offset,
+      useAgentResultSession: true,
+    }));
+    mocks.executeMulti.mockResolvedValueOnce([{ columns: ["id"], rows: [[1]], affected_rows: 0, execution_time_ms: 1, session_id: "t1", has_more: true }]).mockResolvedValueOnce([{ columns: ["id", "v"], rows: [[2, 4]], affected_rows: 0, execution_time_ms: 1, has_more: false }]);
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const id = store.createTab(connectionId, "app", "items", "query");
+    const executionTarget = { connectionId: "dyn", database: "app" };
+    await store.executeTabSql(id, sql, { executionTarget, pagination: { limit: 1, offset: 0 } });
+    const tab = store.tabs.find((t) => t.id === id)!;
+    expect(tab.result?.rows).toEqual([[1]]);
+    await store.executeTabSql(id, sql, {
+      executionTarget,
+      pagination: { limit: 1, offset: 1, sessionId: "t1", clientSessionId: tab.resultClientSessionId },
+      preservePageOnFailure: true,
+      preserveResultDuringExecution: true,
+      appendResult: { maxRows: 100 },
+    });
+    expect(mocks.executeMulti.mock.calls.map(([target]) => target)).toEqual(["dyn", "dyn"]);
+    expect(tab.result?.rows).toEqual([
+      [1, null],
+      [2, 4],
+    ]);
+  });
+
+  it("rejects a changed PostgreSQL projection when appending from a DynamoDB tab", async () => {
+    const sql = 'SELECT * FROM "items" ORDER BY id';
+    mocks.getConnectionConfig.mockImplementation((id: string) => ({ id, db_type: id === "dyn" ? "dynamodb" : "postgres", database: "app" }));
+    mocks.prepareQueryPaginationExecutionPlan.mockImplementation(async ({ pagination }) => ({
+      sqlToExecute: `${sql} LIMIT 1 OFFSET ${pagination.offset}`,
+      pageSql: sql,
+      pageLimit: 1,
+      pageOffset: pagination.offset,
+      useAgentResultSession: false,
+    }));
+    const first = { columns: ["id"], rows: [[1]], affected_rows: 0, execution_time_ms: 1 };
+    mocks.executeMulti.mockResolvedValueOnce([first]).mockResolvedValueOnce([{ ...first, columns: ["id", "v"], rows: [[2, 4]] }]);
+    const { useQueryStore } = await import("@/stores/queryStore");
+    const store = useQueryStore();
+    const id = store.createTab("dyn", "app", "items", "query");
+    const executionTarget = { connectionId: "pg", database: "app" };
+    await store.executeTabSql(id, sql, { executionTarget, pagination: { limit: 1, offset: 0 } });
+    const tab = store.tabs.find((t) => t.id === id)!;
+    const displayed = tab.result!;
+    const appended = await store.executeTabSql(id, sql, {
+      executionTarget,
+      pagination: { limit: 1, offset: 1 },
+      preservePageOnFailure: true,
+      preserveResultDuringExecution: true,
+      appendResult: { maxRows: 100 },
+    });
+    expect(mocks.executeMulti.mock.calls.map(([target]) => target)).toEqual(["pg", "pg"]);
+    expect(appended).toBe(false);
+    expect(tab.result).toBe(displayed);
+    expect(displayed.columns).toEqual(["id"]);
+    expect(displayed.rows).toEqual([[1]]);
+    expect(resultPaginationFailures.get(displayed)?.errorResult.rows[0]?.[0]).toContain("Result columns changed");
+  });
+
   it.each([false, true])("keeps the loaded page and stops using an expired OceanBase cursor (append=%s)", async (append) => {
     const connectionId = "ob-page-test";
     const sql = "SELECT id FROM users";
