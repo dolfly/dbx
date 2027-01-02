@@ -213,6 +213,7 @@ vi.mock("@/lib/backend/api", () => ({
   listDataTypes: mocks.listDataTypes,
   buildTableStructureChangeSql: mocks.buildTableStructureChangeSql,
   executeBatch: mocks.executeBatch,
+  buildMysqlAutoIncrementSql: vi.fn(),
 }));
 
 import TableStructureEditor from "@/components/structure/TableStructureEditor.vue";
@@ -315,6 +316,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  mocks.connection.db_type = "sqlserver";
   for (const app of mountedApps.splice(0)) app.unmount();
   document.body.innerHTML = "";
 });
@@ -449,5 +451,28 @@ describe("TableStructureEditor SQL Server computed columns", () => {
 
     expect(notNullCheckbox.checked).toBe(false);
     expect(notNullCheckbox.disabled).toBe(true);
+  });
+});
+
+describe("TableStructureEditor SQL Server save", () => {
+  it.each([
+    { table: "an ordinary table", transport: "sqlserver", memoryOptimized: 0, transaction: true },
+    { table: "a table over JDBC", transport: "jdbc", memoryOptimized: 0, transaction: true },
+    { table: "a memory-optimized table, which refuses DDL in a transaction", transport: "sqlserver", memoryOptimized: 1, transaction: false },
+  ])("saves $table with transaction $transaction", async ({ transport = "sqlserver", memoryOptimized, transaction }) => {
+    mocks.connection.db_type = transport;
+    mocks.executeQuery.mockImplementation(async (_connection: string, _database: string, sql: string) => ({
+      columns: [],
+      rows: sql.includes("TableIsMemoryOptimized") ? [[memoryOptimized]] : [],
+    }));
+    const root = await mountEditor(draftWithColumns([{ name: "QTY", dataType: "int" }]));
+    const name = root.querySelector<HTMLInputElement>("[data-column-name-input]")!;
+    name.value = "QUANTITY";
+    name.dispatchEvent(new Event("input"));
+    const apply = () => Array.from(root.querySelectorAll("button")).find((el) => el.textContent?.trim() === "structureEditor.apply")!;
+    await vi.waitFor(() => expect(apply().disabled).toBe(false), { timeout: 3000 });
+    apply().click();
+    await vi.waitFor(() => expect(mocks.executeBatch).toHaveBeenCalled());
+    expect(mocks.executeBatch.mock.calls[0]![5]).toBe(transaction);
   });
 });

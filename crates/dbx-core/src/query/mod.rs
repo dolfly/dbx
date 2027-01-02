@@ -4978,7 +4978,7 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
     // deploy, imports) document a mixed-outcome-on-failure behaviour instead, so
     // they are deliberately not capped here.
     if options.use_transaction == Some(true) && statements.len() > 1 {
-        if batch_transaction_ddl_is_unrollbackable(db_type, &statements) {
+        if batch_transaction_ddl_is_unrollbackable(batch_ddl_dialect(db_type, split_db_type), &statements) {
             return Err(
                 "use_transaction cannot be used with a batch whose DDL cannot be rolled back: DDL statements implicitly commit and cannot be undone. Run the batch without use_transaction (auto-commit, one result per statement) or split the DDL and DML into separate calls."
                     .to_string()
@@ -6558,7 +6558,12 @@ pub async fn execute_statements_with_transaction_option(
             );
         }
         let db_type = connection_database_type(state, connection_id).await;
-        if batch_transaction_ddl_is_unrollbackable(db_type, statements) {
+        let dialect = if db_type == Some(DatabaseType::Jdbc) {
+            batch_ddl_dialect(db_type, connection_statement_split_database_type(state, connection_id).await)
+        } else {
+            db_type
+        };
+        if batch_transaction_ddl_is_unrollbackable(dialect, statements) {
             return Err(
                 "use_transaction cannot be used with a batch whose DDL cannot be rolled back: DDL statements implicitly commit and cannot be undone. Run the batch without use_transaction (auto-commit, one result per statement) or split the DDL and DML into separate calls."
                     .to_string(),
@@ -7271,6 +7276,38 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
             }
             return result.map_err(QueryExecutionError::Agent);
         }
+        Some(BatchTransactionPath::JdbcSqlServer) => {
+            // Manual sessions isolate every statement on one JDBC connection. Never
+            // emulate a transaction with separate calls against the shared pool.
+            let txn = begin_manual_transaction(state, connection_id, database, schema, catalog).await?;
+            let mut affected_rows = 0;
+            for sql in statements {
+                let options = ManualTransactionExecutionOptions { timeout_secs, ..Default::default() };
+                match Box::pin(execute_in_manual_transaction_with_options(state, &txn, sql, database, schema, options))
+                    .await
+                {
+                    Ok(results) => {
+                        for result in results {
+                            affected_rows += result.into_query_result().affected_rows;
+                        }
+                    }
+                    Err(error) => {
+                        // Statement errors roll back immediately. A validation error
+                        // can leave the session open before execution starts.
+                        if state.transaction_sessions.read().await.contains_key(&txn) {
+                            if let Err(rollback) = rollback_manual_transaction(state, &txn).await {
+                                return Err(format!("{error}. Rollback failed: {rollback}").into());
+                            }
+                        }
+                        return Err(error.into());
+                    }
+                }
+            }
+            let mut result = commit_manual_transaction(state, &txn).await?;
+            result.affected_rows = affected_rows;
+            result.execution_time_ms = start.elapsed().as_millis();
+            Ok(result)
+        }
         Some(BatchTransactionPath::Explicit) => {
             let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
             exec_tx_explicit_inner(state, pool_key, mysql_dialect, Some(database), statements, schema, start)
@@ -7290,6 +7327,15 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     }
 
     result
+}
+
+// A JDBC syntax profile alone does not imply transactional DDL. SQL Server has
+// a dedicated JDBC transaction path below. Keep all other backend checks intact.
+fn batch_ddl_dialect(backend: Option<DatabaseType>, dialect: Option<DatabaseType>) -> Option<DatabaseType> {
+    match (backend, dialect) {
+        (Some(DatabaseType::Jdbc), Some(DatabaseType::SqlServer)) => dialect,
+        _ => backend,
+    }
 }
 
 /// Whether an opt-in explicit batch transaction (`use_transaction`) must be
@@ -7318,6 +7364,7 @@ enum BatchTransactionPath {
     Sqlite(db::sqlite::SqliteHandle),
     Agent(Arc<crate::db::agent_driver::PooledAgentClient>),
     Explicit,
+    JdbcSqlServer,
     Unsupported,
 }
 
@@ -7327,6 +7374,9 @@ fn batch_transaction_path(pool: &PoolKind) -> BatchTransactionPath {
         PoolKind::Mysql(pool, _mode) => BatchTransactionPath::Mysql(pool.clone()),
         PoolKind::Sqlite(pool) => BatchTransactionPath::Sqlite(pool.clone()),
         PoolKind::SqlServer(_) => BatchTransactionPath::Explicit,
+        PoolKind::ExternalDriver { config, .. } if crate::schema::is_sqlserver_external_driver_config(config) => {
+            BatchTransactionPath::JdbcSqlServer
+        }
         PoolKind::Agent(client) => BatchTransactionPath::Agent(client.clone()),
         PoolKind::MessageQueue
         | PoolKind::Nacos
@@ -13085,6 +13135,18 @@ for line in sys.stdin:
     fn agent_execute_batch_unsupported_ignores_unrelated_errors() {
         assert!(!is_agent_execute_batch_unsupported("ORA-00955: name is already used by an existing object"));
         assert!(!is_agent_execute_batch_unsupported("Agent RPC error (-1): unknown method: execute_query"));
+    }
+
+    #[test]
+    fn jdbc_sqlserver_batch_uses_transactional_ddl_without_enabling_other_jdbc_backends() {
+        let mut config = test_connection_config(DatabaseType::Jdbc);
+        config.connection_string = Some("jdbc:sqlserver://localhost".to_string());
+        let backend = Some(config.db_type);
+        let dialect = batch_ddl_dialect(backend, Some(statement_split_database_type(&config)));
+        assert_eq!(dialect, Some(DatabaseType::SqlServer));
+        assert!(!batch_transaction_ddl_is_unrollbackable(dialect, &["DROP INDEX ix ON t".into()]));
+        assert_eq!(batch_ddl_dialect(backend, Some(DatabaseType::Postgres)), backend);
+        assert_eq!(batch_ddl_dialect(backend, Some(DatabaseType::Oracle)), backend);
     }
 
     #[test]
