@@ -1,6 +1,6 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use sqlparser::dialect::OracleDialect;
+use sqlparser::dialect::{MySqlDialect, OracleDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::tokenizer::{Token, Tokenizer, Whitespace};
 
@@ -1241,7 +1241,7 @@ pub fn build_view_ddl_sql(input: BuildViewDdlInput) -> String {
         return String::new();
     }
     if input.database_type.is_some_and(is_mysql_like) {
-        return display_mysql_view_ddl(source, &quote_mysql_identifier(&input.name));
+        return display_mysql_view_ddl(source, &quote_mysql_identifier(&input.name), input.schema.as_deref());
     }
     let terminated_source = if matches!(
         input.database_type,
@@ -1523,7 +1523,7 @@ fn is_opengauss_like(database_type: DatabaseType) -> bool {
     matches!(database_type, DatabaseType::Gaussdb | DatabaseType::OpenGauss)
 }
 
-fn is_mysql_like(database_type: DatabaseType) -> bool {
+pub fn is_mysql_like(database_type: DatabaseType) -> bool {
     matches!(database_type, DatabaseType::Mysql | DatabaseType::Goldendb)
 }
 
@@ -1788,12 +1788,94 @@ fn executable_oracle_trigger_ddl(source: &str) -> String {
     ensure_semicolon(trimmed)
 }
 
+/// Puts `target`, which is a quoted database with its dot or nothing, in the place of a
+/// database in the definition of a MySQL view, so that the view reads the tables of the
+/// database it is created in. MySQL writes the database before every table, unless it is the
+/// current one: `db`.`table`.`column`. A table may also have the alias `db`.
+pub fn mysql_view_in_database(definition: &str, database: &str, target: &str) -> String {
+    let Ok(mut tokens) = Tokenizer::new(&MySqlDialect {}, definition).tokenize_with_location() else {
+        return definition.to_string();
+    };
+    tokens.retain(|token| !matches!(token.token, Token::Whitespace(_)));
+    // SHOW CREATE quotes identifiers consistently. With ANSI_QUOTES the MySQL tokenizer
+    // reports them as double-quoted strings. Never infer the quote from literal contents.
+    let ansi = !tokens.iter().any(|t| matches!(&t.token, Token::Word(w) if w.quote_style == Some('`')));
+    fn quoted(token: &Token, ansi: bool) -> Option<&str> {
+        match token {
+            Token::Word(word) if word.quote_style == Some('`') => Some(&word.value),
+            Token::DoubleQuotedString(name) if ansi => Some(name),
+            _ => None,
+        }
+    }
+    let at = |index: usize| tokens.get(index).map(|t| &t.token);
+    let keyword = |index, kw| matches!(at(index), Some(Token::Word(w)) if w.keyword == kw);
+    // A table/subquery alias or CTE can own a two-part column reference. Only
+    // actual identifiers can introduce that ambiguity, never a string or comment.
+    let aliased = tokens.iter().enumerate().any(|(i, t)| {
+        if quoted(&t.token, ansi) != Some(database) || at(i + 1) == Some(&Token::Period) {
+            return false;
+        }
+        let previous = i.checked_sub(1).and_then(at);
+        previous.is_some_and(|token| quoted(token, ansi).is_some() || *token == Token::RParen)
+            || (keyword(i + 1, Keyword::AS) && at(i + 2) == Some(&Token::LParen))
+            || (at(i + 1) == Some(&Token::LParen)
+                && (previous == Some(&Token::Comma) || (i > 0 && keyword(i - 1, Keyword::WITH))))
+    });
+
+    // Token positions count characters, not bytes. Walk the original text once even
+    // for single-line SHOW CREATE output with thousands of qualified names.
+    let mut chars = definition.chars();
+    let mut location = sqlparser::tokenizer::Location::new(1, 1);
+    let mut offset = |end| {
+        while location < end {
+            if chars.next()? == '\n' {
+                location.line += 1;
+                location.column = 1;
+            } else {
+                location.column += 1;
+            }
+        }
+        (location == end).then_some(definition.len() - chars.as_str().len())
+    };
+    let mut output = String::with_capacity(definition.len());
+    let mut copied = 0;
+    for (i, token) in tokens.iter().enumerate() {
+        if quoted(&token.token, ansi) != Some(database)
+            || i.checked_sub(1).and_then(at) == Some(&Token::Period)
+            || at(i + 1) != Some(&Token::Period)
+            || at(i + 2).and_then(|t| quoted(t, ansi)).is_none()
+        {
+            continue;
+        }
+        if aliased && at(i + 3) != Some(&Token::Period) && !(i > 0 && keyword(i - 1, Keyword::VIEW)) {
+            continue;
+        }
+        let dot = tokens[i + 1].span;
+        let Some(start) = offset(token.span.start) else { return definition.to_string() };
+        let Some(end) = offset(token.span.end) else { return definition.to_string() };
+        let Some(period) = offset(dot.start) else { return definition.to_string() };
+        let Some(next) = offset(dot.end) else { return definition.to_string() };
+        if &definition[period..next] != "." {
+            return definition.to_string();
+        }
+        output.push_str(&definition[copied..start]);
+        output.push_str(target);
+        output.push_str(&definition[end..period]);
+        copied = next;
+    }
+    output.push_str(&definition[copied..]);
+    output
+}
+
 /// View DDL shown in Edit Structure. MySQL returns `CREATE VIEW`, which the
 /// structure editor used to present like a table script. Rewrite that to
-/// `CREATE OR REPLACE VIEW` and keep the view name unqualified.
-fn display_mysql_view_ddl(source: &str, view_name: &str) -> String {
+/// `CREATE OR REPLACE VIEW` and keep the view name unqualified, as well as the
+/// tables of the same database: a schema comparison creates the view in another one.
+/// MariaDB leaves the current database out of the name of the view, but not out of its tables.
+/// Then `database` tells which one that is.
+fn display_mysql_view_ddl(source: &str, view_name: &str, database: Option<&str>) -> String {
     let trimmed = source.trim();
-    if let Some(statement) = rewrite_mysql_view_statement(trimmed) {
+    if let Some(statement) = rewrite_mysql_view_statement(trimmed, database) {
         return statement;
     }
     if Regex::new(r"(?i)^(?:CREATE|ALTER)\s+").unwrap().is_match(trimmed) {
@@ -1802,16 +1884,21 @@ fn display_mysql_view_ddl(source: &str, view_name: &str) -> String {
     format!("CREATE OR REPLACE VIEW {view_name} AS\n{}", ensure_semicolon(trimmed))
 }
 
-fn rewrite_mysql_view_statement(source: &str) -> Option<String> {
+fn rewrite_mysql_view_statement(source: &str, database: Option<&str>) -> Option<String> {
     let start = leading_sql_statement_start(source);
     let executable = source[start..].trim_end();
     let create_view = Regex::new(
-        r"(?is)^(?:CREATE|ALTER)\s+(?:OR\s+REPLACE\s+)?(?P<options>(?:ALGORITHM\s*=\s*(?:UNDEFINED|MERGE|TEMPTABLE)\s+)?(?:DEFINER\s*=\s*(?:(?:`(?:``|[^`])+`|'(?:''|[^'])+'|[^\s]+)\s*@\s*(?:`(?:``|[^`])+`|'(?:''|[^'])+'|[^\s]+)|CURRENT_USER(?:\(\))?)\s+)?(?:SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s+)?)VIEW\s+(?:(?:`(?:``|[^`])+`|[A-Za-z0-9_$]+)\s*\.\s*)?(?P<rest>.*)$",
+        r#"(?is)^(?:CREATE|ALTER)\s+(?:OR\s+REPLACE\s+)?(?P<options>(?:ALGORITHM\s*=\s*(?:UNDEFINED|MERGE|TEMPTABLE)\s+)?(?:DEFINER\s*=\s*(?:(?:`(?:``|[^`])+`|'(?:''|[^'])+'|[^\s]+)\s*@\s*(?:`(?:``|[^`])+`|'(?:''|[^'])+'|[^\s]+)|CURRENT_USER(?:\(\))?)\s+)?(?:SQL\s+SECURITY\s+(?:DEFINER|INVOKER)\s+)?)VIEW\s+(?:(?P<database>"(?:""|[^"])+"|`(?:``|[^`])+`|[A-Za-z0-9_$]+)\s*\.\s*)?(?P<rest>.*)$"#,
     )
     .unwrap();
     let captures = create_view.captures(executable)?;
     let options = captures.name("options").map(|value| value.as_str()).unwrap_or("");
     let rest = captures.name("rest")?.as_str();
+    let named = captures.name("database").map(|name| unquote_quoted_identifier(name.as_str()));
+    let rest = match named.as_deref().or(database) {
+        Some(database) => mysql_view_in_database(rest, database, ""),
+        None => rest.to_string(),
+    };
     let statement = format!("CREATE OR REPLACE {options}VIEW {rest}");
     Some(ensure_semicolon(&format!("{}{}", &source[..start], statement.trim_start())))
 }
@@ -5838,5 +5925,40 @@ END "F_REC_2";"#
             });
             assert!(multiple_relations.is_err());
         }
+    }
+
+    #[test]
+    fn mysql_view_alias_detection_ignores_literals_and_comments() {
+        let source = "CREATE VIEW `src`.`v` AS SELECT 'example) `src`' AS `label`, 'x''y `src`.`t`' AS `s` /* ) `src` `src`.`t` */ FROM `src`.`t`";
+        let expected = "CREATE VIEW `v` AS SELECT 'example) `src`' AS `label`, 'x''y `src`.`t`' AS `s` /* ) `src` `src`.`t` */ FROM `t`";
+        for q in ["`", "\""] {
+            assert_eq!(mysql_view_in_database(&source.replace('`', q), "src", ""), expected.replace('`', q));
+        }
+        assert_eq!(
+            mysql_view_in_database("select '名' from\n`src`/* keep */.`t`", "src", "`dest`."),
+            "select '名' from\n`dest`./* keep */`t`"
+        );
+        let aliased = "CREATE VIEW `src`.`v` AS SELECT `src`.`n` FROM `src`.`t` `src`";
+        assert_eq!(
+            mysql_view_in_database(aliased, "src", ""),
+            "CREATE VIEW `v` AS SELECT `src`.`n` FROM `src`.`t` `src`"
+        );
+    }
+
+    #[test]
+    fn a_shown_mysql_view_reads_the_tables_of_the_current_database() {
+        // MariaDB gives the second form when the database is the current one.
+        for (name, database) in [("`shop`.`v`", None), ("`v`", Some("shop"))] {
+            let source = format!("CREATE ALGORITHM=UNDEFINED VIEW {name} AS select `o`.`id` AS `id` from (`shop`.`orders` `o` join `other`.`t`)");
+            assert_eq!(
+                display_mysql_view_ddl(&source, "`v`", database),
+                "CREATE OR REPLACE ALGORITHM=UNDEFINED VIEW `v` AS select `o`.`id` AS `id` from (`orders` `o` join `other`.`t`);"
+            );
+        }
+        let ansi = r#"CREATE VIEW "shop"."v" AS select "o"."id" AS "id" from "shop"."orders" "o""#;
+        assert_eq!(
+            display_mysql_view_ddl(ansi, "`v`", Some("shop")),
+            r#"CREATE OR REPLACE VIEW "v" AS select "o"."id" AS "id" from "orders" "o";"#
+        );
     }
 }
