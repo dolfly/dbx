@@ -2901,7 +2901,7 @@ function insertTemplateOptions(context: TableTemplateContext, rowCount: number) 
 }
 
 function warnInsertTemplatePkConflicts(contexts: TableTemplateContext[], rowCount: number) {
-  const conflicts = contexts.flatMap((context) => insertTemplatePrimaryKeyConflicts(context.columns, rowCount));
+  const conflicts = contexts.flatMap((context) => insertTemplatePrimaryKeyConflicts(context.columns, rowCount, context.dbType));
   if (conflicts.length) {
     toast(t("contextMenu.insertRowsPkConflictWarning", { columns: conflicts.map((conflict) => conflict.column).join(", "), rows: rowCount }), 6000);
   }
