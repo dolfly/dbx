@@ -131,10 +131,10 @@ impl Clone for ChClient {
 }
 
 #[derive(Deserialize)]
-struct ChJsonResult {
+struct ChJsonResult<Data = Vec<Vec<serde_json::Value>>> {
     exception: Option<String>,
     meta: Vec<ChColumn>,
-    data: Vec<Vec<serde_json::Value>>,
+    data: Data,
     #[serde(default)]
     #[allow(dead_code)]
     rows: usize,
@@ -224,6 +224,7 @@ fn build_connection_test_url(base_url: &str, extra_params: Option<&str>) -> Stri
 #[derive(Default)]
 struct ClickHouseStreamParser {
     line_index: usize,
+    map_row_types: Option<Vec<String>>,
     columns: Vec<String>,
 }
 
@@ -250,11 +251,16 @@ impl ClickHouseStreamParser {
             }
             1 => {
                 let column_types = parse_stream_string_array(line, "column types")?;
+                self.map_row_types = column_types.iter().any(|ty| ty.contains("Map(")).then(|| column_types.clone());
                 self.line_index = 2;
                 Ok(Some(ClickHouseQueryStreamItem::Columns { columns: self.columns.clone(), column_types }))
             }
             _ => {
-                let row = parse_stream_value_array(line, "row")?;
+                let row = if let Some(types) = &self.map_row_types {
+                    parse_map_row(line, types).map_err(|e| format!("ClickHouse stream parse error in row: {e}"))?
+                } else {
+                    parse_stream_value_array(line, "row")?
+                };
                 // The in-format exception is a single string regardless of the projection.
                 // With one output column it can be indistinguishable from a valid string row.
                 if self.columns.len() != 1 {
@@ -288,6 +294,28 @@ fn parse_stream_string_array(line: &str, label: &str) -> Result<Vec<String>, Str
             })
             .collect()
     })
+}
+
+fn parse_map_row(line: &str, types: &[String]) -> serde_json::Result<Vec<serde_json::Value>> {
+    serde_json::from_str::<Vec<&serde_json::value::RawValue>>(line)?
+        .into_iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            dbx_sql_core::value_literals::parse_clickhouse_json(cell.get(), types.get(i).map_or("", String::as_str))
+        })
+        .collect()
+}
+
+fn parse_compact_result(body: &[u8]) -> serde_json::Result<ChJsonResult> {
+    // Keep the ordinary serde_json path for queries without Map columns.
+    if !body.windows(4).any(|part| part == b"Map(") {
+        return serde_json::from_slice(body);
+    }
+    let result: ChJsonResult<Vec<&serde_json::value::RawValue>> = serde_json::from_slice(body)?;
+    let types = result.meta.iter().map(|column| column._type.clone()).collect::<Vec<_>>();
+    let data =
+        result.data.into_iter().map(|line| parse_map_row(line.get(), &types)).collect::<serde_json::Result<_>>()?;
+    Ok(ChJsonResult { data, meta: result.meta, rows: result.rows, exception: result.exception })
 }
 
 fn parse_stream_value_array(line: &str, label: &str) -> Result<Vec<serde_json::Value>, String> {
@@ -407,7 +435,7 @@ async fn ch_query_with_limit(
         return Err(error);
     }
     read_result.map_err(|e| format!("ClickHouse response failed: {e}"))?;
-    let result: ChJsonResult = serde_json::from_slice(&body).map_err(|e| format!("ClickHouse parse error: {e}"))?;
+    let result = parse_compact_result(&body).map_err(|e| format!("ClickHouse parse error: {e}"))?;
     if let Some(exception) = &result.exception {
         return Err(format!("ClickHouse error: {exception}"));
     }
@@ -1118,6 +1146,18 @@ pub async fn execute_query_with_max_rows(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn clickhouse_map_pairs_survive_compact_and_streamed_results() {
+        let result =
+            parse_compact_result(br#"{"meta":[{"name":"m","type":"Map(String,Int32)"}],"data":[[{"k":1,"k":2}]]}"#)
+                .unwrap();
+        let expected = vec![serde_json::json!([["k", 1], ["k", 2]])];
+        assert_eq!(result.data[0], expected);
+        let mut parser = ClickHouseStreamParser::default();
+        parser.parse_line(r#"["m"]"#).unwrap();
+        parser.parse_line(r#"["Map(String,Int32)"]"#).unwrap();
+        assert_eq!(parser.parse_line(r#"[{"k":1,"k":2}]"#).unwrap(), Some(ClickHouseQueryStreamItem::Row(expected)));
+    }
     #[tokio::test]
     async fn connection_test_error_carries_the_reqwest_source_chain() {
         // Port 1 on loopback is closed everywhere, so the request fails during

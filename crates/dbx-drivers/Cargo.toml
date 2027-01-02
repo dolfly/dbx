@@ -33,7 +33,7 @@ dbx-sql-dialect = { path = "../dbx-sql-dialect" }
 dbx-platform = { path = "../dbx-platform", features = ["host-prompts", "downloads"] }
 dbx-sqlite-worker = { path = "../dbx-sqlite-worker", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = { version = "1.0", features = ["arbitrary_precision", "preserve_order"] }
+serde_json = { version = "1.0", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 json5 = "0.4"
 regex = "1"
 percent-encoding = "2"
