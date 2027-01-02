@@ -66,6 +66,7 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
   const queryStore = useQueryStore();
   const settingsStore = useSettingsStore();
   const pendingDataReloads = new Set<QueryTab>();
+  const preparingSort = new WeakMap<QueryTab, symbol>();
   const metadataRequests = new WeakMap<QueryTab, object>();
 
   async function allowResultGroupReload(tab: QueryTab, intent?: DataGridReloadIntent): Promise<boolean> {
@@ -414,6 +415,7 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
       if ((intent === "auto-refresh" || cachedRefresh) && dataGridPendingChangesState(tab.id, tab.id, tab.resultViewGeneration)) return;
       if (pendingDataReloads.has(tab)) return;
       pendingDataReloads.add(tab);
+      preparingSort.delete(tab);
       const registered = queryStore.tabs.includes(tab);
       const currentTab = () => (registered ? queryStore.tabs.find((item) => item.id === tab.id) : resolveActionTab(tab.id));
       const source = tableMetaForDataTab(tab)!;
@@ -596,7 +598,11 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
         }
         try {
           console.info("[DBX][reloadData:build-sql:start]", { traceId, elapsed: elapsed() });
-          const nextSql = await buildTableSql(tab, { whereInput, orderBy: incomingSortMissing ? undefined : orderBy, limit: pageLimit, offset: pageOffset });
+          const nextSql = await buildTableSql(tab, { whereInput, orderBy: incomingSortMissing ? undefined : orderBy, limit: pageLimit, offset: pageOffset }).catch((error) => {
+            // A refused condition is an error of the page, like one the server refuses.
+            if (stillCurrent()) queryStore.setErrorResult(tab.id, error);
+            throw error;
+          });
           console.info("[DBX][reloadData:build-sql:done]", { traceId, elapsed: elapsed() });
           if (!stillCurrent() || connectionStore.metadataGenerationFor(tab.connectionId, tab.database) !== connectionGeneration || (intent === "cached-refresh" && !canReuseRefreshMetadata(tab))) {
             stopPreparing();
@@ -723,6 +729,7 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
   async function onPaginate(tabId: string | undefined, offset: number, limit: number, whereInput?: string, orderBy?: string, appendRequested = false, queryResultMaxRowsOverride?: number) {
     const tab = resolveActionTab(tabId);
     if (!tab || hasParallelReads(tab)) return;
+    preparingSort.delete(tab);
     const visibleResult = tab.result;
     if (visibleResult && resultPaginationFailures.get(visibleResult)?.kind === "session-lost") return;
     const executionId = tab.executionId;
@@ -917,6 +924,7 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
       toast(t("grid.resultSourceAmbiguous"), 5000);
       return;
     }
+    preparingSort.delete(tab);
     const updateSortState = () => {
       tab.resultSortColumn = direction ? column : undefined;
       tab.resultSortColumnIndex = direction ? columnIndex : undefined;
@@ -949,7 +957,29 @@ export function useDataGridActions(activeTab: ComputedRef<QueryTab | undefined>,
       // 把排序写回 tab；这里再写 headerOrderBy 会让同一排序同时存在于两个字段，
       // 刷新/页签恢复合并时重复（#16782/#16758）。只有未携带排序状态的旧调用才回退。
       if (effectiveOrderBy === undefined) tab.orderByInput = headerOrderBy;
-      const sql = await buildTableSql(tab, { orderBy, whereInput, limit, offset: pagination.offset });
+      // A second sort can finish before the first SQL builder returns.
+      const token = Symbol();
+      preparingSort.set(tab, token);
+      const generation = tab.resultViewGeneration;
+      const execution = tab.executionId;
+      const current = () => {
+        if (preparingSort.get(tab) !== token || resolveActionTab(tab.id) !== tab) return false;
+        if (tab.executionId !== undefined && tab.executionId !== execution) return false;
+        // The query already running at the click may publish and release its slot during
+        // this build. Its result predates this sort, unlike a replacement from another run.
+        return tab.resultViewGeneration === generation || (execution !== undefined && tab.result?.sourceExecutionId === execution);
+      };
+      let sql: string;
+      try {
+        sql = await buildTableSql(tab, { orderBy, whereInput, limit, offset: pagination.offset });
+        if (!current()) return;
+      } catch (error) {
+        if (!current()) return;
+        queryStore.setErrorResult(tab.id, error);
+        throw error;
+      } finally {
+        if (preparingSort.get(tab) === token) preparingSort.delete(tab);
+      }
       queryStore.updateSql(tab.id, sql);
       const sortOptions = {
         pagination,

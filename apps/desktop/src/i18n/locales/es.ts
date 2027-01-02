@@ -3202,6 +3202,7 @@ export default withEnglishFallback({
     calculateTotalRows: "Contar filas totales",
     calculateTotalRowsInline: "(contar filas totales)",
     calculateTotalRowsFailed: "Error al contar: {message}",
+    notACondition: "WHERE y ORDER BY admiten una condición y un orden, no otras instrucciones. No se ejecutó nada.",
     tableOperationFailed: "La operación sobre la tabla falló: {message}",
     rowsAffected: "{count} filas afectadas",
     querySuccess: "Consulta ejecutada exitosamente",

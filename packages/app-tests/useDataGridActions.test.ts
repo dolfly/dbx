@@ -134,6 +134,132 @@ test("data reload executes before slow metadata refresh completes", async () => 
   }
 });
 
+test.each([false, true])("a pending sort survives its predecessor finishing but respects a newer query (newer query: %s)", async (newerQuery) => {
+  const restore = installMemoryStorage();
+  const originalFetch = globalThis.fetch;
+  const { useDataGridActions } = await import("../../apps/desktop/src/composables/useDataGridActions.ts");
+  const api = await import("../../apps/desktop/src/lib/backend/api.ts");
+  setActivePinia(createPinia());
+  const store = useQueryStore();
+  useConnectionStore().addEphemeralConnection(conn("mysql-1"));
+  const id = store.createTab("mysql-1", "app", "items", "data");
+  store.setTableMeta(id, { tableName: "items", tableType: "TABLE", columns: [], primaryKeys: [] });
+  const tab = store.tabs.find((t) => t.id === id)!;
+  const actions = useDataGridActions(computed(() => tab));
+  let finishBuild!: (sql: string) => void;
+  let finishQuery!: () => void;
+  const secondBuild = new Promise<string>((resolve) => (finishBuild = resolve));
+  const build = vi.spyOn(api, "buildTableSelectSql").mockResolvedValueOnce("SELECT id FROM items ORDER BY id ASC").mockReturnValueOnce(secondBuild);
+  const executed: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const { pathname } = new URL(String(input), "http://localhost");
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (pathname === "/api/query/prepare-pagination-plan") return Response.json({ sqlToExecute: body.options.sql, useAgentResultSession: false });
+    if (pathname === "/api/query/execute-multi") {
+      executed.push(body.sql);
+      if (executed.length === 1) await new Promise<void>((resolve) => (finishQuery = resolve));
+      return Response.json([{ columns: ["id"], rows: body.sql.includes("ASC") ? [[1], [2]] : [[2], [1]], affected_rows: 0, execution_time_ms: 1 }]);
+    }
+    return Response.json(null);
+  }) as typeof fetch;
+  try {
+    const earlier = actions.onSort(id, "id", 0, "asc");
+    await waitFor(() => !!finishQuery, 5000);
+    const earlierId = tab.executionId;
+    assert.ok(earlierId);
+    const later = actions.onSort(id, "id", 0, "desc");
+    await waitFor(() => build.mock.calls.length === 2);
+    finishQuery();
+    await earlier;
+    assert.equal(tab.result?.sourceExecutionId, earlierId);
+    assert.equal(tab.executionId, undefined);
+    if (newerQuery) await store.executeTabSql(id, "SELECT id FROM items WHERE id > 0");
+    finishBuild("SELECT id FROM items ORDER BY id DESC");
+    await later;
+    assert.equal(executed.length, 2);
+    assert.match(executed[1]!, newerQuery ? /WHERE id > 0/ : /ORDER BY id DESC/);
+    assert.deepEqual(tab.result?.rows, [[2], [1]]);
+    if (!newerQuery) assert.equal(tab.resultSortDirection, "desc");
+  } finally {
+    build.mockRestore();
+    globalThis.fetch = originalFetch;
+    restore();
+  }
+});
+
+test.each(["error", "success"])("a late sort %s cannot replace a newer result", async (outcome) => {
+  const restore = installMemoryStorage();
+  const { useDataGridActions } = await import("../../apps/desktop/src/composables/useDataGridActions.ts");
+  const api = await import("../../apps/desktop/src/lib/backend/api.ts");
+  setActivePinia(createPinia());
+  const store = useQueryStore();
+  useConnectionStore().addEphemeralConnection(conn("mysql-1"));
+  const id = store.createTab("mysql-1", "app", "items", "data");
+  store.setTableMeta(id, { tableName: "items", tableType: "TABLE", columns: [], primaryKeys: [] });
+  const tab = store.tabs.find((t) => t.id === id)!;
+  const actions = useDataGridActions(computed(() => tab));
+  let finish!: (sql: string) => void;
+  let fail!: (error: Error) => void;
+  const first = new Promise<string>((resolve, reject) => {
+    finish = resolve;
+    fail = reject;
+  });
+  const build = vi.spyOn(api, "buildTableSelectSql").mockReturnValueOnce(first).mockResolvedValue("SELECT id FROM items ORDER BY id DESC");
+  const execute = vi.spyOn(store, "executeTabSql").mockImplementation(async () => {
+    tab.result = { columns: ["id"], rows: [[10]], affected_rows: 0, execution_time_ms: 1 };
+  });
+  try {
+    const earlier = actions.onSort(id, "id", 0, "asc");
+    await vi.waitFor(() => assert.equal(build.mock.calls.length, 1));
+    await actions.onSort(id, "id", 0, "desc");
+    assert.deepEqual(tab.result?.rows, [[10]]);
+    if (outcome === "error") fail(new Error("old sort failure"));
+    else finish("SELECT id FROM items ORDER BY id ASC");
+    await earlier;
+    assert.equal(execute.mock.calls.length, 1);
+    assert.deepEqual(tab.result?.rows, [[10]]);
+  } finally {
+    execute.mockRestore();
+    build.mockRestore();
+    restore();
+  }
+});
+
+test.each(["reload", "sort"] as const)("%s shows a refused condition and sends nothing", async (action) => {
+  const restoreStorage = installMemoryStorage();
+  const originalFetch = globalThis.fetch;
+  const { useDataGridActions } = await import("../../apps/desktop/src/composables/useDataGridActions.ts");
+  const refused = "WHERE and ORDER BY take a condition and an order, not other statements. Nothing was run.";
+  const requested: string[] = [];
+  globalThis.fetch = (async (input) => {
+    const { pathname } = new URL(String(input), "http://localhost");
+    requested.push(pathname);
+    if (pathname === "/api/query/build-table-select-sql") return Response.json({ message: refused }, { status: 400 });
+    return Response.json(pathname.startsWith("/api/schema/") ? [] : null);
+  }) as typeof fetch;
+
+  try {
+    setActivePinia(createPinia());
+    const queryStore = useQueryStore();
+    useConnectionStore().addEphemeralConnection(conn("mysql-1"));
+    const tabId = queryStore.createTab("mysql-1", "app", "users", "data");
+    queryStore.setTableMeta(tabId, { tableName: "users", tableType: "TABLE", columns: [], primaryKeys: [] });
+    const tab = queryStore.tabs.find((item) => item.id === tabId)!;
+    const actions = useDataGridActions(computed(() => tab));
+    const where = "1=1) ; DELETE FROM x; --";
+    await assert.rejects(action === "reload" ? actions.onReloadData(tabId, undefined, undefined, where, undefined, 50, 0) : actions.onSort(tabId, "id", 0, "asc", where));
+
+    assert.deepEqual(tab.result?.rows, [[refused]]);
+    assert.equal(tab.result?.execution_error, true);
+    assert.equal(tab.isExecuting, false);
+    assert.ok(requested.includes("/api/query/build-table-select-sql"));
+    assert.ok(!requested.some((path) => path.startsWith("/api/query/execute")), requested.join());
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreStorage();
+  }
+});
+
 test.each(["invalidated", "expired", "reconnected", "different key", "changed while preparing", "switched table", "pending edit"] as const)("explicit quick refresh reuses only current table metadata: %s", async (scenario) => {
   const restoreStorage = installMemoryStorage();
   const { useDataGridActions } = await import("../../apps/desktop/src/composables/useDataGridActions.ts");

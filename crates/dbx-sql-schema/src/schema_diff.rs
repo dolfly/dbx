@@ -11429,7 +11429,10 @@ mod tests {
         let virtual_column = ColumnInfo { extra: Some("generated always as virtual".into()), ..plain.clone() };
         let stored_column = ColumnInfo { extra: Some("generated always as stored".into()), ..plain.clone() };
         let changes = [
-            wrap_table_diff("added_virtual", diff_columns(&[base.clone(), virtual_column], &[base.clone()])),
+            wrap_table_diff(
+                "added_virtual",
+                diff_columns(&[base.clone(), virtual_column], std::slice::from_ref(&base)),
+            ),
             wrap_table_diff("added_stored", diff_columns(&[base, stored_column.clone()], &[])),
             wrap_table_diff(
                 "modified_stored",
