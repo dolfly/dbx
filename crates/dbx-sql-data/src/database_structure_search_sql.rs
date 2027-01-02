@@ -322,6 +322,12 @@ fn sqlite_search_namespace<'a>(database: &'a str, schema: Option<&'a str>) -> &'
     }
 }
 
+/// Automatic materialized-view storage and refresh work tables must not
+/// become independently selectable relations in any catalog listing.
+pub fn clickhouse_visible_table_filter(name: &'static str) -> String {
+    format!(" AND NOT startsWith({name}, '.inner.') AND NOT startsWith({name}, '.inner_id.') AND NOT startsWith({name}, '.tmp.inner_id.')")
+}
+
 fn clickhouse_structure_search_sql(database: &str, pattern_literal: &str, limit: usize) -> String {
     // ClickHouse 的 ORDER BY/LIMIT 只作用于最近的 SELECT，因此各分支先各自排序限额外，
     // 再把 UNION 结果包一层子查询做统一排序与总限量。
@@ -335,7 +341,7 @@ fn clickhouse_structure_search_sql(database: &str, pattern_literal: &str, limit:
          CASE WHEN t.engine = 'MaterializedView' THEN 'MATERIALIZED_VIEW' \
          WHEN position(t.engine, 'View') > 0 THEN 'VIEW' ELSE 'TABLE' END AS object_type \
          FROM system.columns c LEFT JOIN system.tables t ON t.database = c.database AND t.name = c.table \
-         WHERE c.database = {db} \
+         WHERE c.database = {db}{column_table_filter} \
          AND (lower(c.name) LIKE lower({pattern}) OR lower(c.comment) LIKE lower({pattern})) \
          ORDER BY object_schema, object_name, column_name \
          LIMIT {limit} ) \
@@ -346,13 +352,15 @@ fn clickhouse_structure_search_sql(database: &str, pattern_literal: &str, limit:
          CASE WHEN engine = 'MaterializedView' THEN 'MATERIALIZED_VIEW' \
          WHEN position(engine, 'View') > 0 THEN 'VIEW' ELSE 'TABLE' END AS object_type \
          FROM system.tables \
-         WHERE database = {db} \
+         WHERE database = {db}{table_filter} \
          AND lower(COALESCE(comment, '')) LIKE lower({pattern}) \
          ORDER BY object_schema, object_name \
          LIMIT {table_limit} ) \
          ) ORDER BY object_schema, object_name, column_name \
          LIMIT {total_limit}",
         db = sql_string_literal(database),
+        column_table_filter = clickhouse_visible_table_filter("c.table"),
+        table_filter = clickhouse_visible_table_filter("name"),
         pattern = pattern_literal,
         limit = limit,
         table_limit = table_limit,
@@ -598,6 +606,14 @@ fn like_pattern(term: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clickhouse_structure_search_hides_inner_tables_in_both_branches() {
+        let sql = clickhouse_structure_search_sql("db", "'test'", 10);
+        for name in ["name", "c.table"] {
+            assert!(sql.contains(&clickhouse_visible_table_filter(name)));
+        }
+    }
 
     #[test]
     fn sqlite_structure_search_scopes_catalog_and_pragma() {

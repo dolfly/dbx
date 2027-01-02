@@ -1,4 +1,5 @@
 use dbx_sql_core::sql_risk::{classify_sql_risk_for_database, SqlRisk};
+use dbx_sql_data::database_structure_search_sql::clickhouse_visible_table_filter;
 use futures::StreamExt;
 use reqwest::{Certificate, Client as HttpClient};
 use serde::Deserialize;
@@ -914,12 +915,15 @@ fn clickhouse_tables_sql(
 ) -> String {
     let columns = if include_comment { "name, engine, comment" } else { "name, engine" };
     let database_lit = clickhouse_literal(database);
+    // A materialized view without `TO` keeps its rows in a hidden table of its own, which is
+    // not one of the user's tables: it follows the view.
+    let hidden_filter = clickhouse_visible_table_filter("name");
     let table_kind_filter = if table_objects_only { " AND position(engine, 'View') = 0" } else { "" };
     let name_filter = clickhouse_table_name_filter_sql(filter, include_comment);
     let pagination = limit.map(|limit| format!(" LIMIT {limit} OFFSET {}", offset.unwrap_or(0))).unwrap_or_default();
 
     format!(
-        "SELECT {columns} FROM system.tables WHERE database = '{database_lit}'{table_kind_filter}{name_filter} ORDER BY name{pagination}"
+        "SELECT {columns} FROM system.tables WHERE database = '{database_lit}'{hidden_filter}{table_kind_filter}{name_filter} ORDER BY name{pagination}"
     )
 }
 
@@ -967,10 +971,11 @@ fn clickhouse_escape_like_literal(value: &str) -> String {
 
 pub async fn list_object_statistics(client: &ChClient, database: &str) -> Result<Vec<ObjectStatistics>, String> {
     let database_lit = clickhouse_literal(database);
+    let hidden_filter = clickhouse_visible_table_filter("name");
     let sql = format!(
         "SELECT name, total_rows, total_bytes \
          FROM system.tables \
-         WHERE database = '{database_lit}' \
+         WHERE database = '{database_lit}'{hidden_filter} \
          ORDER BY name"
     );
     let result = ch_query(client, &sql, Some(database)).await?;
@@ -2218,6 +2223,7 @@ mod tests {
         assert!(sql.contains("ORDER BY name LIMIT 102 OFFSET 100"));
         assert!(sql.find("position(engine, 'View') = 0").unwrap() < sql.find("ORDER BY name").unwrap());
         assert!(sql.find("lowerUTF8(name) LIKE '%orders%'").unwrap() < sql.find("ORDER BY name").unwrap());
+        assert!(sql.contains("AND NOT startsWith(name, '.inner.') AND NOT startsWith(name, '.inner_id.')"));
     }
 
     #[test]

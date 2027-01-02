@@ -559,6 +559,106 @@ fn database_export_total_objects(request: &DatabaseExportRequest, counts: &Datab
     total
 }
 
+// The inner table may be hidden even when its view is readable. Use the
+// visible definition: self-storing views declare ENGINE, forwarded views use TO.
+fn clickhouse_stores_rows(ddl: &str) -> Result<bool, String> {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens =
+        Tokenizer::new(&sqlparser::dialect::ClickHouseDialect {}, ddl).tokenize().map_err(|e| e.to_string())?;
+    let mut depth = 0;
+    let mut forwarded = false;
+    let mut refresh = false;
+    let mut tokens = tokens.into_iter().filter(|t| !matches!(t, Token::Whitespace(_))).peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(word) if depth == 0 && word.quote_style.is_none() => {
+                match word.value.to_ascii_uppercase().as_str() {
+                    "AS" => break,
+                    "TO" => forwarded = true,
+                    "REFRESH" if matches!(tokens.peek(), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("EVERY") || w.value.eq_ignore_ascii_case("AFTER")) => {
+                        refresh = true
+                    }
+                    "ENGINE" if matches!(tokens.peek(), Some(Token::Eq)) => {
+                        if refresh {
+                            return Err(
+                                "Cannot safely restore a refreshable materialized view with its own rows".into()
+                            );
+                        }
+                        return Ok(true);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if forwarded {
+        Ok(false)
+    } else {
+        Err("Missing materialized view storage definition".into())
+    }
+}
+
+/// Keep DDL in the objects phase unless storage must be restored. Only write a
+/// view's own rows, after its sources and before any downstream view exists.
+fn plan_clickhouse_export_views<'a>(
+    database: &str,
+    tables: &mut Vec<&'a crate::types::TableInfo>,
+    views: &mut Vec<&'a crate::types::TableInfo>,
+    rows: &[Vec<Value>],
+    include_data: bool,
+) -> Result<HashSet<String>, String> {
+    use sqlparser::{
+        ast::{visit_relations, ObjectNamePart},
+        dialect::ClickHouseDialect,
+        parser::Parser,
+    };
+    use std::ops::ControlFlow;
+    let mut stored = HashSet::new();
+    let mut dependencies = Vec::new();
+    let catalog: HashMap<_, _> = rows.iter().filter_map(|r| Some((r.first()?.as_str()?, r))).collect();
+    for view in views.iter() {
+        let name = &view.name;
+        let row = catalog.get(name.as_str()).ok_or_else(|| format!("Missing ClickHouse metadata for view {name}"))?;
+        let text = |i: usize| {
+            row.get(i).and_then(Value::as_str).ok_or_else(|| format!("Incomplete ClickHouse metadata for view {name}"))
+        };
+        if include_data
+            && text(1)? == "MaterializedView"
+            && clickhouse_stores_rows(text(2)?).map_err(|e| format!("ClickHouse view {name}: {e}"))?
+        {
+            stored.insert(name.clone());
+        }
+        if views.len() > 1 {
+            let statements = Parser::parse_sql(&ClickHouseDialect {}, text(3)?)
+                .map_err(|e| format!("Cannot order ClickHouse view {name}: {e}"))?;
+            for stmt in &statements {
+                let _ = visit_relations(stmt, |relation| {
+                    let parts = &relation.0;
+                    let local = match parts.as_slice() {
+                        [_] => true,
+                        [ObjectNamePart::Identifier(schema), _] => schema.value == database,
+                        _ => false,
+                    };
+                    if local {
+                        if let Some(ObjectNamePart::Identifier(source)) = parts.last() {
+                            dependencies.push((name.clone(), source.value.clone()));
+                        }
+                    }
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+        }
+    }
+    *views = sort_export_views_by_dependencies(views, &dependencies);
+    if !stored.is_empty() {
+        tables.append(views);
+    }
+    Ok(stored)
+}
+
 fn mysql_sql_string_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
@@ -6260,6 +6360,31 @@ async fn export_database_sql_core_inner_with_phases(
         });
         tables = stables.into_iter().chain(children).collect();
     }
+    let clickhouse_stored_views = if db_type == DatabaseType::ClickHouse && request.include_data && !views.is_empty() {
+        let database = if request.schema.is_empty() { &request.database } else { &request.schema };
+        let sql = format!(
+            "SELECT name, engine, create_table_query, as_select FROM system.tables WHERE database = {} AND position(engine, 'View') > 0",
+            mysql_sql_string_literal(database)
+        );
+        let result = await_export_operation(
+            &request.export_id,
+            Box::pin(crate::transfer::execute_read_on_pool(state, &pool_key, &sql)),
+        )
+        .await?;
+        plan_clickhouse_export_views(database, &mut tables, &mut views, &result.rows, request.include_data)?
+    } else {
+        HashSet::new()
+    };
+    let export_rows = |table: &crate::types::TableInfo| {
+        request.include_data
+            && (db_type != DatabaseType::ClickHouse
+                || !table.table_type.contains("VIEW")
+                || clickhouse_stored_views.contains(&table.name))
+    };
+    let export_ddl = |table: &crate::types::TableInfo| {
+        request.include_structure
+            || (db_type == DatabaseType::ClickHouse && request.include_objects && table.table_type.contains("VIEW"))
+    };
     if request.include_objects && db_type == DatabaseType::Mysql && views.len() > 1 {
         match list_mysql_export_view_dependencies(state, &request.connection_id, &request.database, &client_session_id)
             .await
@@ -6607,6 +6732,8 @@ async fn export_database_sql_core_inner_with_phases(
         let prefetch_targets: Vec<(usize, String)> =
             tables.iter().enumerate().map(|(index, table_info)| (index, table_info.name.clone())).collect();
         let mut prefetch_stream = futures::stream::iter(prefetch_targets.into_iter().map(|(index, table_name)| {
+            let needs_ddl = export_ddl(tables[index]);
+            let needs_rows = export_rows(tables[index]);
             let client_session_id = client_session_id.clone();
             let separately_exported_or_excluded_tables = separately_exported_or_excluded_tables.clone();
             let citus_distribution = citus_for_table(&table_name);
@@ -6614,7 +6741,7 @@ async fn export_database_sql_core_inner_with_phases(
                 if is_export_cancelled_now(&request.export_id) {
                     return (index, PrefetchedTableMetadata { ddl: None, columns: None });
                 }
-                let ddl = if request.include_structure {
+                let ddl = if needs_ddl {
                     Some(
                         await_export_operation(
                             &request.export_id,
@@ -6637,7 +6764,7 @@ async fn export_database_sql_core_inner_with_phases(
                 if is_export_cancelled_now(&request.export_id) {
                     return (index, PrefetchedTableMetadata { ddl, columns: None });
                 }
-                let columns = if request.include_data {
+                let columns = if needs_rows {
                     Some(
                         await_export_operation(
                             &request.export_id,
@@ -6851,7 +6978,7 @@ async fn export_database_sql_core_inner_with_phases(
         let mut table_ddl_text: Option<String> = None;
 
         // Export structure
-        if request.include_structure {
+        if export_ddl(table_info) {
             // IoTDB supplies its own dialect-specific delete preamble with the DDL.
             if request.drop_table_if_exists && !matches!(db_type, DatabaseType::Postgres | DatabaseType::Iotdb) {
                 writeln!(file, "{}", drop_table_if_exists_sql(table_name, &request.schema, &db_type, identifier_quote))
@@ -6974,7 +7101,7 @@ async fn export_database_sql_core_inner_with_phases(
         // Export data
         // A TDengine super table only carries the shared schema and tags; its rows
         // belong to the child tables, which are exported individually.
-        if request.include_data
+        if export_rows(table_info)
             && !(db_type == DatabaseType::Tdengine
                 && crate::tdengine_export_sql::is_tdengine_stable_table_type(Some(table_info.table_type.as_str())))
         {
@@ -12192,6 +12319,73 @@ COMMENT ON TABLE "s"."t" IS 'kept';"#
             statements,
             vec!["INSERT INTO \"BINS\" (\"R\", \"LR\", \"NOTE\") VALUES (HEXTORAW('00ffdeadbeef'), HEXTORAW('01'), '0x01');"]
         );
+    }
+
+    #[test]
+    fn clickhouse_views_that_store_rows_are_exported_after_their_sources() {
+        use super::plan_clickhouse_export_views;
+
+        let relation = |name: &str, table_type: &str| crate::types::TableInfo {
+            name: name.to_string(),
+            table_type: table_type.to_string(),
+            valid: None,
+            comment: None,
+            parent_schema: None,
+            parent_name: None,
+        };
+        let events = relation("events", "BASE TABLE");
+        let [cascade, plain, totals] = ["a_cascade", "plain", "totals"].map(|name| relation(name, "VIEW"));
+        let mut tables = vec![&events];
+        let mut views = vec![&cascade, &plain, &totals];
+        let rows = vec![
+            vec![
+                json!("plain"),
+                json!("View"),
+                json!("CREATE VIEW plain AS SELECT * FROM events"),
+                json!("SELECT * FROM events"),
+            ],
+            vec![
+                json!("totals"),
+                json!("MaterializedView"),
+                json!("CREATE MATERIALIZED VIEW totals ENGINE = Log AS SELECT * FROM plain"),
+                json!("SELECT * FROM db.plain"),
+            ],
+            vec![
+                json!("a_cascade"),
+                json!("MaterializedView"),
+                json!("CREATE MATERIALIZED VIEW a_cascade ENGINE = Log AS SELECT * FROM totals"),
+                json!("SELECT * FROM totals"),
+            ],
+        ];
+        let names = |relations: &[&crate::types::TableInfo]| {
+            relations.iter().map(|relation| relation.name.clone()).collect::<Vec<_>>()
+        };
+        assert!(plan_clickhouse_export_views("db", &mut tables, &mut views, &rows, false).unwrap().is_empty());
+        assert_eq!(names(&tables), ["events"]);
+        assert_eq!(names(&views), ["plain", "totals", "a_cascade"]);
+        assert!(plan_clickhouse_export_views("db", &mut tables, &mut views, &rows[..2], true).is_err());
+        let stored = plan_clickhouse_export_views("db", &mut tables, &mut views, &rows, true).unwrap();
+        assert_eq!(names(&tables), ["events", "plain", "totals", "a_cascade"]);
+        assert!(views.is_empty());
+        assert_eq!(stored.len(), 2);
+        assert!(!stored.contains("plain"));
+    }
+
+    #[test]
+    fn clickhouse_stored_view_classification_uses_visible_ddl() {
+        use super::clickhouse_stores_rows;
+        assert!(clickhouse_stores_rows(
+            "CREATE MATERIALIZED VIEW `TO` (x String COMMENT 'TO') ENGINE = Log AS SELECT x FROM t"
+        )
+        .unwrap());
+        assert!(
+            !clickhouse_stores_rows("CREATE MATERIALIZED VIEW v TO dest (x String) AS SELECT 'ENGINE' AS x").unwrap()
+        );
+        assert!(
+            clickhouse_stores_rows("CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY ENGINE = Log AS SELECT 1").is_err()
+        );
+        assert!(!clickhouse_stores_rows("CREATE MATERIALIZED VIEW v TO db.engine AS SELECT 1").unwrap());
+        assert!(clickhouse_stores_rows("").is_err());
     }
 
     #[test]
